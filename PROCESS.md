@@ -186,6 +186,13 @@ ship.** Its description starts with a **Ship Card**:
   from Organizer and TestFlight, with what was done about each, or "nothing
   new since vX.Y".
 
+After the release sync has made the Notion Releases row, Claude spawns the
+`help-drafter` agent with the app, repo path, version, release PR and that
+row's URL. It drafts the help changes the release needs into the Help Content
+database for Joe; nothing reaches a site until he approves (`HELP.md`).
+PlowR's in-app help ships in the build, so its rows need Joe's call before
+step 1.
+
 Joe then:
 
 1. Merges the release PR.
@@ -209,8 +216,10 @@ Joe then:
    card to Passed or Failed in Notion, and puts the build number, the checked
    commit and the QA result on the Releases row. A failure goes back through
    "Every change", then step 3 again.
-5. App Store Connect → Distribution → new version → Add Build → pastes What's
-   New → Add for Review → Submit. Tells Claude "submitted build N".
+5. Reviews the Help Content **Needs your call** view in Notion and sets each
+   row Approved, Keep as is or Draft an update (`HELP.md`). Then App Store
+   Connect → Distribution → new version → Add Build → pastes What's New →
+   Add for Review → Submit. Tells Claude "submitted build N".
 
 After step 5, Claude tags the build's commit `vX.Y` (lightweight) and pushes
 the tag, and sets the Notion Releases row to `In Review` with the build number
