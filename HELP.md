@@ -72,8 +72,11 @@ once against each row: only the approved entries, nothing else.
 **6. One PR per site.** Push the branch and open the PR. Title `docs: help
 updates (<yyyy-mm-dd>)`; the body lists each row by Name and Type (no Notion
 links: the repos are public), the check's output, and any row left out and
-why. **Never queue it for auto-merge and never merge it: Joe merges help
-PRs.** Rows stay Approved while the PR is open.
+why. Where the repo has `.github/pull_request_template.md` (PlowR and
+Wockett do, even for site-only PRs), fill in every section, including the
+line `**Critic verdict:** not major`, which the "Critic verdict" check reads.
+**Never queue it for auto-merge and never merge it: Joe merges help PRs.**
+Rows stay Approved while the PR is open.
 
 **7. After Joe merges.** On a later run, or when Joe says it merged, confirm
 with `gh pr view <n> --json state,mergedAt`. Then set each row in that PR to
