@@ -11,6 +11,7 @@ only; nothing private goes in). Checked out at `~/.claude/toolkit`.
 | --- | --- |
 | `PROCESS.md` | How every change and every release ships, for every app |
 | `NEW-APP.md` | Starting a new app, from Xcode to the first auto-merged PR |
+| `HELP.md` | Help content: drafted at every release, applied only after Joe approves |
 
 ## Layout
 
@@ -80,14 +81,22 @@ an existing app only by copying it into that repo.
 
 ## Agents
 
-`agents/` holds Joe's five subagents: `critic`, `test-auditor`,
-`release-checker`, `crash-triage` and `aso-writer`. Moved here 2026-09-27, so
+`agents/` holds Joe's six subagents: `critic`, `test-auditor`,
+`release-checker`, `crash-triage`, `aso-writer` and `help-drafter`. Moved here 2026-09-27, so
 they are backed up and change through PRs like everything else. Claude Code
 loads them from `~/.claude/agents/`, where each is a symlink to this folder.
 After editing one here, the change reaches new sessions once the PR merges and
 `~/.claude/toolkit` is pulled. They read the repo's `app.json` and `CLAUDE.md`
 instead of naming an app. The self-test checks each file still loads: its
 frontmatter, and a `name` that matches the file name.
+
+A new agent needs its symlink once, after its PR merges and the toolkit is
+pulled: `ln -s ~/.claude/toolkit/agents/<name>.md ~/.claude/agents/<name>.md`.
+
+Each agent lists its `tools`, except one that needs a connector (Notion): a
+connector's tool names carry an account-specific id, which has no place in a
+public repo, so `help-drafter` inherits the session's tools and names what it
+may not use in `disallowedTools` instead. The self-test accepts either.
 
 ## The session-start hook
 

@@ -324,9 +324,11 @@ for f in files:
     meta = {k.strip(): v.strip() for k, v in meta.items()}
     if meta.get("name") != f.stem:
         bad.append(f"{f.name}: name is {meta.get('name')!r}, should be {f.stem!r}")
-    for key in ("description", "tools"):
-        if not meta.get(key):
-            bad.append(f"{f.name}: no {key}")
+    if not meta.get("description"):
+        bad.append(f"{f.name}: no description")
+    # tools, or (for an agent that needs a connector) disallowedTools: one must say what it may use.
+    if not meta.get("tools") and not meta.get("disallowedTools"):
+        bad.append(f"{f.name}: no tools or disallowedTools")
     if len(body.strip()) < 200:
         bad.append(f"{f.name}: body is nearly empty")
 print("\n".join(bad)); sys.exit(1 if bad else 0)
