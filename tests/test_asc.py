@@ -264,6 +264,50 @@ class RequestTests(unittest.TestCase):
                 asc.Api(send=fake).get_all("/v1/apps")
             self.assertEqual(len(fake.calls), 1)
 
+    def sent(self, answer):
+        """Runs http_send against a fake opener; returns (result or Fail, the Request it was given)."""
+        seen = []
+
+        class Opener:
+            def open(self, req, timeout=None):
+                seen.append(req)
+                if isinstance(answer, Exception):
+                    raise answer
+                return io.BytesIO(answer)
+        real, asc.OPENER = asc.OPENER, Opener()
+        try:
+            try:
+                return asc.http_send("POST", BASE + "/v1/x", {"a": 1}, "TOKEN.abc.def"), seen[0]
+            except asc.Fail as e:
+                return e, seen[0]
+        finally:
+            asc.OPENER = real
+
+    def test_http_send_builds_the_request(self):
+        got, req = self.sent(b'{"data": {"id": "1"}}')
+        self.assertEqual(got, {"data": {"id": "1"}})
+        self.assertEqual((req.get_method(), req.full_url, json.loads(req.data)), ("POST", BASE + "/v1/x", {"a": 1}))
+        self.assertEqual(req.get_header("Authorization"), "Bearer TOKEN.abc.def")
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+        self.assertEqual(self.sent(b"")[0], {})
+
+    def test_http_send_failures_are_reported_without_the_token(self):
+        import urllib.error
+        http = urllib.error.HTTPError(BASE + "/v1/x", 401, "no", {}, io.BytesIO(b'{"errors":[{"code":"NOT_AUTHORIZED","detail":"d"}]}'))
+        for answer, expect in ((http, "HTTP 401"), (urllib.error.URLError("dns"), "could not reach"),
+                               (TimeoutError("slow"), "connection failed"), (b"<html>", "not JSON")):
+            got, _ = self.sent(answer)
+            self.assertIsInstance(got, asc.Fail, expect)
+            self.assertEqual(got.code, 1)
+            self.assertIn(expect, str(got))
+            self.assertNotIn("TOKEN", str(got))
+
+    def test_redirects_are_refused(self):
+        self.assertTrue(any(isinstance(h, asc.NoRedirect) for h in asc.OPENER.handlers))
+        import urllib.request
+        req = urllib.request.Request(BASE + "/v1/x")
+        self.assertIsNone(asc.NoRedirect().redirect_request(req, None, 302, "Found", {}, "https://elsewhere.example/"))
+
     def test_http_error_text(self):
         text = asc.describe_http_error("POST", "u", 403, json.dumps(
             {"errors": [{"code": "FORBIDDEN_ERROR", "detail": "no access"}]}))
@@ -498,6 +542,16 @@ class WriteTests(unittest.TestCase):
             code, _, err, fake = run(argv, self.submit_routes(subs=[sub]))
             self.assertEqual((code, fake.writes()), (1, []))
             self.assertIn("already open", err)
+        waiting = item("reviewSubmissions", "S0", state="WAITING_FOR_REVIEW")
+        waiting["relationships"] = {"items": {"data": []}}
+        empty = item("reviewSubmissions", "S1", state="READY_FOR_REVIEW")
+        empty["relationships"] = {"items": {"data": []}}
+        for subs in ([waiting], [empty, {**empty, "id": "S2"}]):
+            code, _, err, fake = run(argv, self.submit_routes(subs=subs))
+            self.assertEqual((code, fake.writes()), (1, []))
+        code, out, _, fake = run(argv[:-1], self.submit_routes(subs=[empty]))
+        self.assertEqual(code, 3)
+        self.assertIn("reusing the empty draft submission S1", out)
         code, _, _, fake = run(argv, self.submit_routes())
         self.assertIn("filter[state]=READY_FOR_REVIEW,UNRESOLVED_ISSUES,WAITING_FOR_REVIEW,IN_REVIEW&include=items",
                       [u for m, u, _ in fake.calls if "/v1/reviewSubmissions?" in u][0])
@@ -693,6 +747,8 @@ class GameCenterTests(unittest.TestCase):
             [{**ACH, "localizations": {}}],
             [{**ACH, "localizations": {"en-US": {"name": "First"}}}],
             [{**ACH, "vendorIdentifier": ""}],
+            [{**ACH, "localizations": {"en-US": {**ACH["localizations"]["en-US"], "nmae": "x"}}}],
+            [{**ACH, "localizations": {"en-US": {**ACH["localizations"]["en-US"], "name": 5}}}],
         ]
         for data in bad:
             code, _, _, fake = run(["achievements", "com.x.app", "--file", self.file(data), "--yes"])
@@ -700,6 +756,10 @@ class GameCenterTests(unittest.TestCase):
         code, _, err, fake = run(["leaderboards", "com.x.app", "--file", self.file([{**LB, "defaultFormatter": "NUMBER"}]), "--yes"])
         self.assertEqual((code, fake.calls), (2, []))
         self.assertIn("INTEGER", err)
+        for data in ([{**LB, "scoreRangeStart": 0}], [{**LB, "localizations": {"en-US": {"name": "Best", "formatterSufix": "pts"}}}],
+                     [{**LB, "localizations": {"en-US": {"name": "Best", "formatterSuffix": 3}}}]):
+            code, _, _, fake = run(["leaderboards", "com.x.app", "--file", self.file(data), "--yes"])
+            self.assertEqual((code, fake.calls), (2, []), data)
 
 
 class DryRunTests(unittest.TestCase):

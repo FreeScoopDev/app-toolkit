@@ -187,6 +187,18 @@ def resource(rtype, attributes=None, relationships=None, rid=None):
     return {"data": data}
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect. urllib would carry the Authorization header to
+    whatever host a redirect names, and would turn a redirected POST into a GET
+    whose answer looks like success."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def http_send(method, url, body, token):
     """The one place that talks to the network. Returns the parsed JSON answer ({} when empty)."""
     data = json.dumps(body).encode() if body is not None else None
@@ -196,13 +208,19 @@ def http_send(method, url, body, token):
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with OPENER.open(req, timeout=60) as resp:
             text = resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         raise Fail(describe_http_error(method, url, e.code, e.read().decode("utf-8", "replace")), 1)
     except urllib.error.URLError as e:
         raise Fail(f"{method} {url}: could not reach App Store Connect ({e.reason}).", 1)
-    return json.loads(text) if text.strip() else {}
+    except OSError as e:  # a timeout or dropped connection while reading
+        raise Fail(f"{method} {url}: the connection failed ({type(e).__name__}). A write may or may not "
+                   "have been made; check before running it again.", 1)
+    try:
+        return json.loads(text) if text.strip() else {}
+    except ValueError:
+        raise Fail(f"{method} {url}: the answer was not JSON.", 1)
 
 
 def describe_http_error(method, url, status, text):
@@ -580,6 +598,8 @@ def cmd_submit(api, args):
                 raise Fail(f"A review submission is already open for this app ({attrs(sub).get('state')}, "
                            f"{count} item(s)). Finish or cancel it in App Store Connect first.", 1)
     lines = [f"submit {args.platform} version {args.version}, build {args.build}, for App Review"]
+    if reuse:
+        lines.append(f"(reusing the empty draft submission {reuse})")
     for loc in locs or []:
         lines += [f"What's New ({attrs(loc).get('locale')}):"] + indent(attrs(loc).get("whatsNew"))
     confirm(api, args, lines)
