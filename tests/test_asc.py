@@ -139,6 +139,33 @@ class TokenTests(unittest.TestCase):
             with self.assertRaises(asc.Fail):
                 asc.der_to_raw(junk)
 
+    def test_live_path_uses_the_token_and_never_prints_credentials(self):
+        env = {"ASC_KEY_ID": "KEYID12345", "ASC_ISSUER_ID": "issuer-uuid", "ASC_KEY_PATH": self.key}
+        seen, clock = [], [1_700_000_000.0]
+        real_send, real_time = asc.http_send, asc.time.time
+
+        def fake_send(method, url, body, token):
+            seen.append(token)
+            if len(seen) == 1:
+                clock[0] += asc.TOKEN_SECONDS - 30  # the next request is too close to expiry: a new token
+                return {"data": [item("apps", "A1", bundleId="com.x.app")]}
+            raise asc.Fail(asc.describe_http_error(method, url, 401, '{"errors":[{"code":"NOT_AUTHORIZED","detail":"no"}]}'), 1)
+        asc.http_send, asc.time.time = fake_send, lambda: clock[0]
+        try:
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stderr(err):
+                code = asc.main(["versions", "com.x.app"], env=env, out=out)
+        finally:
+            asc.http_send, asc.time.time = real_send, real_time
+        self.assertEqual(code, 1)
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertTrue(all(self.verify(t) for t in seen))
+        text = out.getvalue() + err.getvalue()
+        self.assertIn("HTTP 401", text)
+        for secret in ("KEYID12345", "issuer-uuid", self.key, seen[0], seen[1], seen[0].split(".")[2]):
+            self.assertNotIn(secret, text)
+
     def test_bad_key_is_reported_without_details(self):
         bad = os.path.join(self.tmp.name, "bad.p8")
         with open(bad, "w") as f:
@@ -225,10 +252,17 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(asc.resource("t"), {"data": {"type": "t"}})
 
     def test_pagination_follows_next_links(self):
-        fake = Fake([("GET", "page2", {"data": [{"id": "2"}]}),
-                     ("GET", "/v1/apps", {"data": [{"id": "1"}], "links": {"next": "https://x/page2"}})])
+        fake = Fake([("GET", "/v1/apps/page2", {"data": [{"id": "2"}]}),
+                     ("GET", "/v1/apps", {"data": [{"id": "1"}], "links": {"next": BASE + "/v1/apps/page2"}})])
         got = asc.Api(send=fake).get_all("/v1/apps")
         self.assertEqual([i["id"] for i in got["data"]], ["1", "2"])
+
+    def test_pagination_never_leaves_apples_host(self):
+        for nxt in ("https://evil.example/v1/apps", BASE + ".evil.example/x", "http://api.appstoreconnect.apple.com/x"):
+            fake = Fake([("GET", "/v1/apps", {"data": [], "links": {"next": nxt}})])
+            with self.assertRaises(asc.Fail):
+                asc.Api(send=fake).get_all("/v1/apps")
+            self.assertEqual(len(fake.calls), 1)
 
     def test_http_error_text(self):
         text = asc.describe_http_error("POST", "u", 403, json.dumps(
@@ -454,6 +488,26 @@ class WriteTests(unittest.TestCase):
         self.assertEqual([(m, u.replace(BASE, "")) for m, u, _ in fake.writes()],
                          [("POST", "/v1/reviewSubmissionItems"), ("PATCH", "/v1/reviewSubmissions/S0")])
 
+    def test_submit_reuses_only_a_provably_empty_draft(self):
+        argv = ["submit", "com.x.app", "2.0", "--build", "41", "--yes"]
+        full = item("reviewSubmissions", "S0", state="READY_FOR_REVIEW")
+        full["relationships"] = {"items": {"data": [{"type": "reviewSubmissionItems", "id": "I0"}]}}
+        unknown = item("reviewSubmissions", "S0", state="READY_FOR_REVIEW")
+        unknown["relationships"] = {"items": {"links": {"related": "x"}}}
+        for sub in (full, unknown):
+            code, _, err, fake = run(argv, self.submit_routes(subs=[sub]))
+            self.assertEqual((code, fake.writes()), (1, []))
+            self.assertIn("already open", err)
+        code, _, _, fake = run(argv, self.submit_routes())
+        self.assertIn("filter[state]=READY_FOR_REVIEW,UNRESOLVED_ISSUES,WAITING_FOR_REVIEW,IN_REVIEW&include=items",
+                      [u for m, u, _ in fake.calls if "/v1/reviewSubmissions?" in u][0])
+
+    def test_write_refuses_without_confirm(self):
+        fake = Fake([("POST", "/v1/x", {})])
+        with self.assertRaises(asc.Fail):
+            asc.Api(send=fake).write("POST", "/v1/x", {})
+        self.assertEqual(fake.calls, [])
+
     def start_routes(self, enabled=True):
         flow = item("ciWorkflows", "W1", name="Release Flow", isEnabled=enabled)
         flow["relationships"] = {"repository": {"data": {"type": "scmRepositories", "id": "REPO"}}}
@@ -482,6 +536,21 @@ class WriteTests(unittest.TestCase):
                              (["start-build", "com.x.app", "Release Flow", "--yes"], self.start_routes(enabled=False))):
             code, _, _, fake = run(argv, routes)
             self.assertEqual((code, fake.writes()), (1, []))
+        argv = ["start-build", "com.x.app", "Release Flow", "--yes"]
+        two = self.start_routes()
+        two[1] = ("GET", "/v1/ciProducts?", {"data": [item("ciProducts", "P1"), item("ciProducts", "P2")]})
+        code, _, _, fake = run(argv, two)
+        self.assertEqual((code, fake.writes()), (1, []))
+        gone = self.start_routes()
+        gone[3] = ("GET", "/v1/scmRepositories/REPO/gitReferences", {"data": [
+            item("scmGitReferences", "G1", name="main", kind="BRANCH", isDeleted=True)]})
+        code, _, _, fake = run(argv, gone)
+        self.assertEqual((code, fake.writes()), (1, []))
+
+    def test_limit_is_bounded(self):
+        for bad in ("0", "201", "x"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                asc.main(["builds", "com.x.app", "--limit", bad], env={}, send=Fake([]), out=io.StringIO())
 
 
 ACH = {"vendorIdentifier": "com.x.app.first", "referenceName": "First", "points": 10, "showBeforeEarned": True,
@@ -569,6 +638,35 @@ class GameCenterTests(unittest.TestCase):
         self.assertEqual((code, fake.writes()), (1, []))
         self.assertIn("Skipped com.x.app.first", out)
 
+    def test_live_item_with_changed_attributes_gets_no_write(self):
+        have = item("gameCenterAchievements", "E1", vendorIdentifier="com.x.app.first", referenceName="First", points=5,
+                    showBeforeEarned=True, repeatable=False)
+        live = [item("gameCenterAchievementVersions", "LV", state="LIVE")]
+        other = {**ACH, "vendorIdentifier": "com.x.app.second"}
+        code, out, _, fake = run(["achievements", "com.x.app", "--file", self.file([ACH, other]), "--yes"],
+                                 self.routes(existing=[have], versions=live))
+        self.assertEqual(code, 1)
+        self.assertIn("Skipped com.x.app.first", out)
+        self.assertIn("not made: points", out)
+        self.assertNotIn("Updated com.x.app.first", out)
+        self.assertEqual([(m, u.replace(BASE, "")) for m, u, _ in fake.writes()],
+                         [("POST", "/v2/gameCenterAchievements"), ("POST", "/v2/gameCenterAchievementLocalizations")])
+
+    def test_archived_items_are_skipped(self):
+        have = item("gameCenterAchievements", "E1", vendorIdentifier="com.x.app.first", referenceName="First", points=5,
+                    showBeforeEarned=True, repeatable=False, archived=True)
+        code, out, _, fake = run(["achievements", "com.x.app", "--file", self.file([ACH]), "--yes"], self.routes(existing=[have]))
+        self.assertEqual((code, fake.writes()), (1, []))
+        self.assertIn("archived", out)
+
+    def test_create_stops_when_the_new_item_has_no_single_version(self):
+        routes = self.routes()
+        routes[4] = ("GET", "/versions", {"data": []})
+        code, _, err, fake = run(["achievements", "com.x.app", "--file", self.file([ACH]), "--yes"], routes)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(fake.writes()), 1)
+        self.assertIn("text was not added", err)
+
     def test_group_apps_are_refused(self):
         code, _, _, fake = run(["achievements", "com.x.app", "--file", self.file([ACH]), "--yes"], self.routes(group=True))
         self.assertEqual((code, fake.writes()), (1, []))
@@ -633,7 +731,8 @@ class DryRunTests(unittest.TestCase):
             "start-build": (["start-build", "com.x.app", "Release Flow"], "POST " + BASE + "/v1/ciBuildRuns"),
             "submit": (["submit", "com.x.app", "2.0", "--build", "41"],
                        "PATCH " + BASE + "/v1/reviewSubmissions/{review-submission-id}"),
-            "achievements": (["achievements", "com.x.app", "--file", gc], "POST " + BASE + "/v2/gameCenterAchievements"),
+            "achievements": (["achievements", "com.x.app", "--file", gc],
+                             "GET " + BASE + "/v2/gameCenterAchievements/{new-item-id}/versions"),
             "leaderboards": (["leaderboards", "com.x.app", "--file", lb], "POST " + BASE + "/v2/gameCenterLeaderboards"),
         }
         sub = next(a for a in asc.build_parser()._actions if isinstance(a, asc.argparse._SubParsersAction))

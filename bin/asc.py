@@ -230,6 +230,7 @@ class Api:
         self.send = send
         self.dry_run = dry_run
         self.out = out or sys.stdout
+        self.confirmed = False  # set by confirm(); write() refuses without it
 
     def say(self, text=""):
         print(text, file=self.out)
@@ -258,7 +259,10 @@ class Api:
         while (doc.get("links") or {}).get("next") and (limit is None or len(items) < limit):
             if pages >= MAX_PAGES:
                 raise Fail(f"More than {MAX_PAGES} pages from {path}; narrow the request.", 1)
-            doc = self.send("GET", doc["links"]["next"], None)
+            nxt = doc["links"]["next"]
+            if not str(nxt).startswith(BASE + "/"):
+                raise Fail("App Store Connect's answer pointed its next page at another host; stopping.", 1)
+            doc = self.send("GET", nxt, None)
             items += doc.get("data", [])
             included += doc.get("included", [])
             pages += 1
@@ -270,6 +274,8 @@ class Api:
         if self.dry_run:
             self.show(method, url, body, note)
             return None
+        if not self.confirmed:
+            raise Fail(f"Bug: {method} {path} was about to be sent without --yes. Nothing was sent.", 1)
         return self.send(method, url, body)
 
 
@@ -358,6 +364,7 @@ def confirm(api, args, lines):
         return
     if not args.yes:
         raise Fail("Nothing was sent. Run again with --yes to make this change.", 3)
+    api.confirmed = True
 
 
 def read_text(path, limit, what):
@@ -565,12 +572,13 @@ def cmd_submit(api, args):
             if not (attrs(loc).get("whatsNew") or "").strip():
                 api.say(f"Note: {attrs(loc).get('locale')} has no What's New (fine for a first version only).")
         for sub in open_subs["data"]:
-            items = ((sub.get("relationships") or {}).get("items") or {}).get("data") or []
-            if attrs(sub).get("state") == "READY_FOR_REVIEW" and not items:
-                reuse = sub["id"]
+            items = ((sub.get("relationships") or {}).get("items") or {}).get("data")
+            if attrs(sub).get("state") == "READY_FOR_REVIEW" and items == [] and reuse is None:
+                reuse = sub["id"]  # an empty draft, e.g. left by a run that stopped early
             else:
+                count = "an unknown number of" if items is None else len(items)
                 raise Fail(f"A review submission is already open for this app ({attrs(sub).get('state')}, "
-                           f"{len(items)} item(s)). Finish or cancel it in App Store Connect first.", 1)
+                           f"{count} item(s)). Finish or cancel it in App Store Connect first.", 1)
     lines = [f"submit {args.platform} version {args.version}, build {args.build}, for App Review"]
     for loc in locs or []:
         lines += [f"What's New ({attrs(loc).get('locale')}):"] + indent(attrs(loc).get("whatsNew"))
@@ -743,6 +751,7 @@ def cmd_game_center(api, args, kind):
                             "and text instead."])
         for item in items:
             api.write("POST", spec["path"], gc_create_body(item, spec, "{game-center-detail-id}"))
+            api.get(f"{spec['path']}/{{new-item-id}}/versions", {"limit": 200}, note="the version made with it")
             for locale, text in item["localizations"].items():
                 api.write("POST", spec["lpath"], gc_loc_body(spec, "{version-id}", locale, text))
         return
@@ -785,8 +794,11 @@ def cmd_game_center(api, args, kind):
                         lines.append(f"{vid}: change {locale} {', '.join(sorted(diff))}")
         else:
             states = ", ".join(str(attrs(v).get("state")) for v in versions) or "no versions"
-            skipped.append(f"{vid}: text not compared, it has no single editable version ({states}); "
-                           "change live text in App Store Connect")
+            skipped.append(f"{vid}: nothing sent, it has no single editable version ({states}), so its text "
+                           "was not compared"
+                           + (f" and these changes were not made: {', '.join(sorted(changed))}" if changed else "")
+                           + "; change it in App Store Connect")
+            continue
         if changed:
             lines.append(f"{vid}: change " + ", ".join(f"{k} {attrs(have).get(k)!r} -> {v!r}"
                                                          for k, v in sorted(changed.items())))
@@ -830,6 +842,16 @@ def cmd_leaderboards(api, args):
 
 # --- command line ----------------------------------------------------------
 
+def limit_arg(text):
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if not 1 <= n <= 200:
+        raise argparse.ArgumentTypeError("must be a number from 1 to 200")
+    return n
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="asc.py", description="App Store Connect from the command line. "
                                 "Writes print what they will change and need --yes; --dry-run sends nothing.")
@@ -851,9 +873,9 @@ def build_parser():
     add("apps", cmd_apps, "List the apps the key can see.", app=False)
     add("versions", cmd_versions, "List an app's App Store versions and their states.")
     c = add("builds", cmd_builds, "List an app's builds: number, processing state, and the commit Xcode Cloud built.")
-    c.add_argument("--limit", type=int, default=10)
+    c.add_argument("--limit", type=limit_arg, default=10)
     c = add("testflight-feedback", cmd_testflight_feedback, "Show recent TestFlight screenshot and crash feedback.")
-    c.add_argument("--limit", type=int, default=20)
+    c.add_argument("--limit", type=limit_arg, default=20)
     c = add("whats-new", cmd_whats_new, "Show a version's What's New and promotional text.", version=True)
     c.add_argument("--locale")
     c = add("create-version", cmd_create_version, "Create a new App Store version.", write=True, version=True)

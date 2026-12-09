@@ -25,8 +25,8 @@ Account Holder or an Admin can create one.
 5. Note the **Key ID** in that row and the **Issuer ID** at the top of the
    page.
 6. In Terminal, move the file and write the config. This puts both in
-   `~/.config/asc/`, readable only by you. Replace the three values in
-   capitals first:
+   `~/.config/asc/`, readable only by you. Replace `KEYID` (four
+   places) and `ISSUERID` (one) first:
 
    ```bash
    mkdir -p ~/.config/asc && chmod 700 ~/.config/asc && mv ~/Downloads/AuthKey_KEYID.p8 ~/.config/asc/ && chmod 600 ~/.config/asc/AuthKey_KEYID.p8 && printf '{\n  "key_id": "KEYID",\n  "issuer_id": "ISSUERID",\n  "key_path": "~/.config/asc/AuthKey_KEYID.p8"\n}\n' > ~/.config/asc/config.json && chmod 600 ~/.config/asc/config.json
@@ -117,9 +117,10 @@ so a typo cannot become a half-made item.
 - **Putting Game Center items live.** Apple deprecated the v1 "release"
   endpoints and its documentation does not say what replaces them for the v2
   items this script creates. Joe submits new items in App Store Connect.
-- **Text of a Game Center item that is already live.** That needs a new
-  version of the item, a flow the documentation does not show end to end. The
-  command says "Skipped" and exits 1.
+- **Any change to a Game Center item that is already live.** New text needs
+  a new version of the item, a flow the documentation does not show end to
+  end, so the command sends nothing for that item, says "Skipped" with what
+  it did not change, and exits 1.
 - **Apps in a Game Center group.** Refused; the items belong to the group.
 
 Unproven until a first live run, because Apple's documentation leaves them
