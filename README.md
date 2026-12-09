@@ -137,9 +137,11 @@ was called, so it runs on Linux.
 Work in a worktree of this repo, never in `~/.claude/toolkit` itself: that
 checkout is what every app's scripts run from, and what every app's
 `CLAUDE.md` imports. Change it through a PR, like an app: `tests/selftest.sh`
-is the required check (`.claude/app.json`). **The PR is never queued for
-auto-merge: Joe clicks Squash and merge** (PROCESS.md, "Joe merges these"),
-because these scripts run on his Mac in every session and `main` merged
-unreviewed until the 2026-10-12 audit. Then pull it into `~/.claude/toolkit`. Run both apps' `scripts/test.sh` and
+is the required check (`.claude/app.json`). **Every PR here is major, so
+the critic reviews it before Claude merges it** (PROCESS.md, "Who merges";
+a documentation-only PR is read back as a diff instead), because these
+scripts run on Joe's Mac in every session and `main` merged unreviewed until
+the 2026-10-12 audit. Then pull it into `~/.claude/toolkit`, after Joe has
+seen what is coming (PROCESS.md, "Git rules"). Run both apps' `scripts/test.sh` and
 `scripts/lint.sh` (with `APP_TOOLKIT` pointing at the worktree) before calling
 a change done, because it affects every app at once.
