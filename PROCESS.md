@@ -58,8 +58,10 @@ Claude, in a worktree of its own for each branch:
    private, so never a link) on the `**Spec:**` line. Appends each run's
    findings to the spec file under `## Critic` and pushes it. If the PR adds
    or changes tests, also runs `test-auditor` on them and fixes what it finds.
-6. Queues the merge: `gh pr merge <N> --auto --squash`, unless the PR is one
-   of those under "Joe merges these" below. Gives Joe the link.
+6. Merges its own PR, without waiting for Joe: queues it with
+   `gh pr merge <N> --auto --squash` once the critic's verdict is not BLOCK
+   (a change that is not major needs no verdict). The exceptions are under
+   "Who merges" below: the release PR and help PRs. Gives Joe the link.
    If Claude Code's auto-mode safety check refuses it, Claude does not retry
    or look for a way around it: it tells Joe, and he clicks **Squash and
    merge** once every required check is green. (The check queued #93–#106
@@ -128,16 +130,33 @@ often that there was no spec to check against.
 **Hold.** If Joe says "hold #N", Claude runs `gh pr merge <N> --disable-auto`,
 and that PR waits for Joe's own **Squash and merge**.
 
-**Joe merges these.** A PR is never queued for auto-merge when it touches an
-app's privacy policy or terms, `docs/staff/**`, an
-`apple-app-site-association` file or any `.github/workflows/` file, and no
-`app-toolkit` PR ever is. Claude opens it, says in the description that
-it waits for Joe, and Joe clicks **Squash and merge**. Why: `docs/` is live on
-the website minutes after a merge, a workflow change can rewrite the checks
-that guard every later PR, and toolkit scripts run on Joe's Mac in every
-session (2026-10-12 audit, security findings 11 and 12).
+**Who merges.** Claude merges its own PRs once the critic passes and every
+required check is green, in every repo, `app-toolkit` included (Joe,
+2026-12-09). It never merges past a failing or missing check. Two kinds of
+PR still wait for Joe's own **Squash and merge**, and Claude says so in the
+description:
 
-Why auto-merge: by the time Joe clicked Merge, the required checks had already
+- **The release PR.** Merging it is Joe's decision to ship (see "Shipping a
+  version"). Unchanged.
+- **Help PRs** (`HELP.md`): they publish to a live site with no critic
+  round, so they stay Joe's merge until he says otherwise.
+
+**Always major.** A PR that touches an app's privacy policy or terms,
+`docs/staff/**`, an `apple-app-site-association` file or any
+`.github/workflows/` file is major whatever its size, and so is every
+`app-toolkit` PR except a documentation-only one (only `*.md` files outside
+`agents/`), which Claude reads back as a diff before merging. Until
+2026-12-09 these waited for Joe's click instead. Why they still get the
+critic: `docs/` is live on the website minutes after a merge, a workflow
+change can rewrite the checks that guard every later PR, and toolkit scripts
+run on Joe's Mac in every session (2026-10-12 audit, security findings 11 and
+12). The **Critic verdict** check does not know these paths unless the app
+lists them in `criticPaths`, and `app-toolkit` has no such check: there the
+rule is Claude's to follow, and the verdict line in the PR description is the
+record. A merged toolkit change still reaches Joe's Mac only after he sees
+what is coming (see "Git rules").
+
+Why Claude merges: by the time Joe clicked Merge, the required checks had already
 passed, and he was not reviewing code, so the click added only waiting. `main`
 is not what users get; the gate that matters is the release, which stays Joe's.
 
@@ -248,22 +267,25 @@ subagents that each re-read a context of several hundred thousand tokens on
 every call, all on the most expensive model. These rules keep that down;
 they apply to every app.
 
-1. **Choose the model by task complexity and consequence.** Bounded,
-   well-specified work runs on Sonnet: a subagent that implements a branch from
-   its spec, `test-auditor` and `release-checker` (the two agents are set that
-   way in `agents/`; pass `model: sonnet` on a build subagent). Complex
-   architecture, concurrency, persistence, security and hard diagnosis may
-   start on Opus. The `critic` stays on a strong model and independent of the
-   builder. Escalate to Opus when a build fails twice on the same problem, or
-   review findings show it is not converging, handing over the spec, the
-   commit, the evidence and what was tried, rather than letting it loop.
+1. **Builders run on Opus; otherwise the best model for the task.** A
+   subagent that implements a branch from its spec runs on Opus (Joe,
+   2026-11-10: "better and more efficient"; pass `model: opus` on a build
+   subagent). Mechanical checks may stay on Sonnet: `test-auditor` and
+   `release-checker` are set that way in `agents/`. Anything else gets the
+   model that suits its complexity and consequence. The `critic` stays on a
+   strong model and independent of the builder. Escalate to a stronger model,
+   or a fresh agent, when a build fails twice on the same problem, or review
+   findings show it is not converging, handing over the spec, the commit, the
+   evidence and what was tried, rather than letting it loop.
 2. **Small, finishing builds.** One build subagent gets one slice, not a
    whole milestone: it commits, pushes and stops. Past about 300K tokens of
    context, or 150 tool calls with no push, end it and start a fresh agent
    with a short handoff note.
-3. **Restart the orchestrating session at milestones.** After a milestone
-   merges, or at about 300K context, write a handoff note (state, open PRs,
-   next step) and start a new session or `/compact`. Joe does the restart.
+3. **Claude restarts the orchestrating session itself.** After a milestone
+   merges, or at about 250K context, Claude writes a handoff note (state,
+   open PRs, next step) and carries on in a fresh session, without asking
+   Joe (his decision, 2026-12-09). Evidence: in the 2026-12-09 usage review,
+   about 63% of 14 days' spend came from calls above 300K context.
 4. **The critic runs once per stable build** (see "Major changes"), not on
    every push. It stays on Opus, the strong model of rule 1: it is the only reviewer, so this rule cuts
    how often it runs, not how well.
@@ -286,12 +308,22 @@ they apply to every app.
    its call count and whether it hit a limit above, so the next brief is
    sized from real numbers.
 
+## Ready queue
+
+Each app keeps an ordered list of slices that are specified and ready to
+build, in the private specs repo at `specs/<App>/QUEUE.md`. One line per
+slice: the spec's path, its size (S, M or L), and anything it waits on. An
+idle window takes the top item that waits on nothing, and removes its line
+when the PR opens. One builder at a time unless Joe says otherwise. Why: on
+2026-12-09 Joe said his bigger problem was plan capacity going unused, and a
+session with nothing specified has nothing it can safely start.
+
 ## Git rules
 
-- Claude commits, pushes branches, queues auto-merge and pushes release tags.
-  It never pushes to `main`, never force-pushes, never merges past a failing
-  or missing check, and never auto-merges the release PR or a PR under "Joe
-  merges these".
+- Claude commits, pushes branches, merges its own PRs (queued auto-merge) and
+  pushes release tags. It never pushes to `main`, never force-pushes, never
+  merges past a failing or missing check, and never merges the release PR or
+  a help PR (see "Who merges").
 - **Joe's folder** (`~/Desktop/Apps/<App>`) is his. Git there is read-only,
   with `--no-optional-locks`: no `switch`, `checkout`, `merge`, `pull` or
   `commit`. If it needs updating before an emergency archive, give Joe the
