@@ -353,6 +353,8 @@ class ReadTests(unittest.TestCase):
         self.assertTrue(rows["41"].rstrip().endswith("abc123"))
         self.assertTrue(rows["40"].rstrip().endswith("-"))
         self.assertNotIn("/v1/ciBuildRuns/R9/builds", " ".join(u for _, u, _ in fake.calls))
+        code, out, _ = dry(["builds", "com.x.app"])
+        self.assertIn("GET " + BASE + "/v1/ciBuildRuns/{build-run-id}/builds", out)
         self.assertIn("filter[app]=A1&sort=-uploadedDate&limit=10", fake.calls[1][1])
 
     def test_feedback_leaves_out_email(self):
