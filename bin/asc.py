@@ -301,6 +301,7 @@ class Api:
 
 EDITABLE_STATES = ("PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY")
 WHATS_NEW_MAX = 4000
+RUN_LOOKUPS = 30  # most Xcode Cloud runs `builds` asks for their builds, newest first
 PROMO_MAX = 170
 
 
@@ -432,20 +433,32 @@ def cmd_builds(api, args):
                            note="the app's Xcode Cloud product, for commits")
     commits = {}
     if products is None:
-        api.get("/v1/ciProducts/{ci-product-id}/buildRuns", {"include": "builds", "sort": "-number", "limit": 200},
-                note="commit of each build")
+        api.get("/v1/ciProducts/{ci-product-id}/buildRuns", {"sort": "-number", "limit": 200},
+                note="the app's Xcode Cloud runs, newest first")
+        api.get("/v1/ciBuildRuns/{ci-build-run-id}/builds", {"limit": 200},
+                note=f"the builds one run made; asked per run until every listed build has its commit (at most {RUN_LOOKUPS} runs)")
         return
+    wanted = {b["id"] for b in doc["data"]}
+    lookups = 0
     for product in products["data"]:
-        runs = api.get_all(f"/v1/ciProducts/{product['id']}/buildRuns",
-                           {"include": "builds", "sort": "-number", "limit": 200}, limit=200)
+        runs = api.get_all(f"/v1/ciProducts/{product['id']}/buildRuns", {"sort": "-number", "limit": 200}, limit=200)
         for run in runs["data"]:
+            if wanted <= set(commits) or lookups >= RUN_LOOKUPS:
+                break
             sha = (attrs(run).get("sourceCommit") or {}).get("commitSha")
-            for b in ((run.get("relationships") or {}).get("builds") or {}).get("data") or []:
+            if not sha:
+                continue
+            # The list of runs never names their builds (its relationship comes back empty, with or
+            # without include=builds; seen live 2026-12-09), so each run is asked for its own.
+            lookups += 1
+            made = api.get_all(f"/v1/ciBuildRuns/{run['id']}/builds", {"limit": 200})
+            for b in made["data"]:
                 commits[b["id"]] = sha
     table(api, ["BUILD", "STATE", "EXPIRED", "UPLOADED", "COMMIT"],
           [[attrs(b).get("version"), attrs(b).get("processingState"), attrs(b).get("expired"),
             attrs(b).get("uploadedDate"), commits.get(b["id"]) or "-"] for b in doc["data"]])
-    api.say("COMMIT comes from the Xcode Cloud run that made the build; '-' means none of the last 200 runs did.")
+    api.say(f"COMMIT comes from the Xcode Cloud run that made the build; '-' means none of the newest {RUN_LOOKUPS} "
+            "runs with a commit made it (a build archived by hand has no run).")
 
 
 def cmd_testflight_feedback(api, args):

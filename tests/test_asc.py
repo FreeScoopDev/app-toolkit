@@ -335,19 +335,53 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(len(fake.calls), 1)
         self.assertIn("READY_FOR_DISTRIBUTION", out)
 
-    def test_builds_show_the_xcode_cloud_commit(self):
-        run_item = item("ciBuildRuns", "R1", number=41, sourceCommit={"commitSha": "abc123"})
-        run_item["relationships"] = {"builds": {"data": [{"type": "builds", "id": "B1"}]}}
-        code, out, _, fake = run(["builds", "com.x.app"], [
+    def builds_run(self, runs, made, builds=None):
+        """runs: ciBuildRuns items; made: {run id: [build ids]} answered by each run's own /builds."""
+        routes = [
             APP,
-            ("GET", "/v1/builds", {"data": [item("builds", "B1", version="41", processingState="VALID", expired=False),
-                                             item("builds", "B0", version="40", processingState="VALID", expired=False)]}),
+            ("GET", "/v1/builds", {"data": builds or [
+                item("builds", "B1", version="41", processingState="VALID", expired=False),
+                item("builds", "B0", version="40", processingState="VALID", expired=False)]}),
             ("GET", "/v1/ciProducts?", {"data": [item("ciProducts", "P1")]}),
-            ("GET", "/v1/ciProducts/P1/buildRuns", {"data": [run_item]})])
+            ("GET", "/v1/ciProducts/P1/buildRuns", {"data": runs})]
+        routes += [("GET", f"/v1/ciBuildRuns/{rid}/builds", {"data": [item("builds", b) for b in ids]})
+                   for rid, ids in made.items()]
+        return run(["builds", "com.x.app"], routes)
+
+    def test_builds_show_the_xcode_cloud_commit(self):
+        # As Apple answers: the list of runs carries an empty builds relationship, so each run is asked.
+        run_item = item("ciBuildRuns", "R1", number=41, sourceCommit={"commitSha": "abc123"})
+        run_item["relationships"] = {"builds": {"data": []}}
+        code, out, _, fake = self.builds_run([run_item], {"R1": ["B1"]})
         self.assertEqual(code, 0)
         rows = {line.split()[0]: line for line in out.splitlines()}
         self.assertTrue(rows["41"].rstrip().endswith("abc123"))
         self.assertTrue(rows["40"].rstrip().endswith("-"))
+        self.assertIn(BASE + "/v1/ciBuildRuns/R1/builds?limit=200", [c[1] for c in fake.calls])
+
+    def test_builds_stop_asking_runs_once_every_build_has_a_commit(self):
+        runs = [item("ciBuildRuns", f"R{n}", number=n, sourceCommit={"commitSha": f"sha{n}"}) for n in (41, 40, 39)]
+        code, out, _, fake = self.builds_run(runs, {"R41": ["B1"], "R40": ["B0"], "R39": ["BX"]})
+        self.assertEqual(code, 0)
+        rows = {line.split()[0]: line for line in out.splitlines()}
+        self.assertTrue(rows["41"].rstrip().endswith("sha41"))
+        self.assertTrue(rows["40"].rstrip().endswith("sha40"))
+        asked = [c[1] for c in fake.calls if "/v1/ciBuildRuns/" in c[1]]
+        self.assertEqual(len(asked), 2)
+        self.assertFalse(any("R39" in u for u in asked))
+
+    def test_builds_skip_runs_with_no_commit_and_cap_the_lookups(self):
+        runs = [item("ciBuildRuns", "RN", number=99)]  # no sourceCommit: never asked
+        runs += [item("ciBuildRuns", f"R{n}", number=n, sourceCommit={"commitSha": f"sha{n}"}) for n in range(98, 40, -1)]
+        code, out, _, fake = self.builds_run(runs, {f"R{n}": [] for n in range(98, 40, -1)})
+        self.assertEqual(code, 0)
+        asked = [c[1] for c in fake.calls if "/v1/ciBuildRuns/" in c[1]]
+        self.assertEqual(len(asked), asc.RUN_LOOKUPS)
+        self.assertFalse(any("/RN/" in u for u in asked))
+        self.assertIn(f"newest {asc.RUN_LOOKUPS} runs", out)
+
+    def test_builds_first_request(self):
+        code, out, _, fake = self.builds_run([], {})
         self.assertIn("filter[app]=A1&sort=-uploadedDate&limit=10", fake.calls[1][1])
 
     def test_feedback_leaves_out_email(self):
