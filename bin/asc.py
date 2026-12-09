@@ -432,20 +432,27 @@ def cmd_builds(api, args):
                            note="the app's Xcode Cloud product, for commits")
     commits = {}
     if products is None:
-        api.get("/v1/ciProducts/{ci-product-id}/buildRuns", {"include": "builds", "sort": "-number", "limit": 200},
-                note="commit of each build")
+        api.get("/v1/ciProducts/{ci-product-id}/buildRuns", {"sort": "-number", "limit": 200},
+                note="Xcode Cloud runs, newest first")
+        api.get("/v1/ciBuildRuns/{build-run-id}/builds", {"limit": 200},
+                note="for each run numbered like a listed build: the builds it made")
         return
+    # A run's number is the build number it stamps, so only runs numbered like a listed build are
+    # asked for their builds. (Live, 2026-12-09: include=builds on the run list comes back empty.)
+    wanted = {str(attrs(b).get("version")) for b in doc["data"]}
     for product in products["data"]:
-        runs = api.get_all(f"/v1/ciProducts/{product['id']}/buildRuns",
-                           {"include": "builds", "sort": "-number", "limit": 200}, limit=200)
+        runs = api.get_all(f"/v1/ciProducts/{product['id']}/buildRuns", {"sort": "-number", "limit": 200}, limit=200)
         for run in runs["data"]:
+            if str(attrs(run).get("number")) not in wanted:
+                continue
             sha = (attrs(run).get("sourceCommit") or {}).get("commitSha")
-            for b in ((run.get("relationships") or {}).get("builds") or {}).get("data") or []:
+            for b in api.get_all(f"/v1/ciBuildRuns/{run['id']}/builds", {"limit": 200})["data"]:
                 commits[b["id"]] = sha
     table(api, ["BUILD", "STATE", "EXPIRED", "UPLOADED", "COMMIT"],
           [[attrs(b).get("version"), attrs(b).get("processingState"), attrs(b).get("expired"),
             attrs(b).get("uploadedDate"), commits.get(b["id"]) or "-"] for b in doc["data"]])
-    api.say("COMMIT comes from the Xcode Cloud run that made the build; '-' means none of the last 200 runs did.")
+    api.say("COMMIT comes from the Xcode Cloud run that made the build; '-' means Xcode Cloud lists no such run "
+            "(it keeps only recent ones, or the build was a manual archive).")
 
 
 def cmd_testflight_feedback(api, args):

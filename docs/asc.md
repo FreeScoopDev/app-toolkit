@@ -4,10 +4,11 @@ A client for the App Store Connect API, so Claude can do the release steps
 Joe does by hand: read builds and versions, paste What's New, attach the
 build, start Release Flow, submit, and enter Game Center items.
 
-**Status: not proven.** No command has run against Apple yet, because the key
-it needs does not exist. Every endpoint was checked against Apple's API
-documentation on 2026-12-09, and the tests check the requests it builds, but
-the first live run of each command is still a test. Use `--dry-run` first.
+**Status: the read-only commands work; no write has run yet.** On 2026-12-09
+`apps`, `versions`, `builds`, `whats-new` and `testflight-feedback` ran
+against Apple with an App Manager team key. Every write was checked against
+Apple's API documentation and the tests check the requests it builds, but the
+first live run of each write is still a test. Use `--dry-run` first.
 
 ## One-time setup (Joe)
 

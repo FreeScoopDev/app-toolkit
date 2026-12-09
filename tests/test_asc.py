@@ -337,17 +337,22 @@ class ReadTests(unittest.TestCase):
 
     def test_builds_show_the_xcode_cloud_commit(self):
         run_item = item("ciBuildRuns", "R1", number=41, sourceCommit={"commitSha": "abc123"})
-        run_item["relationships"] = {"builds": {"data": [{"type": "builds", "id": "B1"}]}}
+        run_item["relationships"] = {"builds": {"data": []}}  # what Apple really returns in the list
+        other = item("ciBuildRuns", "R9", number=39, sourceCommit={"commitSha": "zzz999"})  # no listed build: not asked
+        same_number = item("ciBuildRuns", "R2", number=40, sourceCommit={"commitSha": "wrong1"})  # made another build
         code, out, _, fake = run(["builds", "com.x.app"], [
             APP,
             ("GET", "/v1/builds", {"data": [item("builds", "B1", version="41", processingState="VALID", expired=False),
                                              item("builds", "B0", version="40", processingState="VALID", expired=False)]}),
             ("GET", "/v1/ciProducts?", {"data": [item("ciProducts", "P1")]}),
-            ("GET", "/v1/ciProducts/P1/buildRuns", {"data": [run_item]})])
+            ("GET", "/v1/ciProducts/P1/buildRuns", {"data": [run_item, same_number, other]}),
+            ("GET", "/v1/ciBuildRuns/R1/builds", {"data": [item("builds", "B1", version="41")]}),
+            ("GET", "/v1/ciBuildRuns/R2/builds", {"data": [item("builds", "BX", version="40")]})])
         self.assertEqual(code, 0)
         rows = {line.split()[0]: line for line in out.splitlines()}
         self.assertTrue(rows["41"].rstrip().endswith("abc123"))
         self.assertTrue(rows["40"].rstrip().endswith("-"))
+        self.assertNotIn("/v1/ciBuildRuns/R9/builds", " ".join(u for _, u, _ in fake.calls))
         self.assertIn("filter[app]=A1&sort=-uploadedDate&limit=10", fake.calls[1][1])
 
     def test_feedback_leaves_out_email(self):
