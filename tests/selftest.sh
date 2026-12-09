@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # The toolkit's own check, run on every PR by .github/workflows/selftest.yml
-# and required on main. Needs only bash, python3 and git, so it runs on Linux.
+# and required on main. Needs only bash, python3, git and openssl, so it runs on Linux.
 # Every "must refuse" case asserts the exact exit code AND that nothing was
 # written, so a script that silently does nothing cannot pass.
 set -euo pipefail
@@ -44,6 +44,9 @@ for f in "$K"/bin/*.sh "$K"/templates/app/scripts/*.sh "$K"/tests/*.sh; do
   bash -n "$f" || bad "bash syntax: $f"
 done
 python3 -m py_compile "$K"/lib/*.py && ok "python compiles"
+# bin/asc.py: request building and token signing, no network (needs the openssl command).
+if out=$(PYTHONDONTWRITEBYTECODE=1 python3 "$K/tests/test_asc.py" 2>&1); then ok "asc.py unit tests ($(grep -o 'Ran [0-9]* tests' <<<"$out"))"
+else bad "asc.py unit tests: $out"; fi
 # Templates: compiled in memory, since a __pycache__ there would be copied into every new app.
 for f in "$K"/templates/app/scripts/*.py; do
   python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$f" || bad "python syntax: $f"
