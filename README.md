@@ -27,7 +27,7 @@ only; nothing private goes in). Checked out at `~/.claude/toolkit`.
 | `bin/session-start.sh` | Claude Code SessionStart hook: says when the session's checkout is behind `origin/main` and prints the current `CLAUDE.md`; says when this toolkit checkout is behind. Silent when everything is current |
 | `bin/lint-hook.sh` | Claude Code PostToolUse hook: after Claude edits or writes a `.swift` file, runs SwiftLint on that file from its repo root with the repo's config and hands the violations to Claude. Report only, never `--fix`; silent otherwise |
 | `bin/install-hooks.sh` | Registers both hooks in `~/.claude/settings.json`, once each; run after cloning the toolkit, and again after a pull that adds a hook |
-| `bin/asc.py <command>` | App Store Connect API client: reads builds, versions and TestFlight feedback; creates a version, sets What's New, attaches a build, starts an Xcode Cloud build, submits, and upserts Game Center items. Writes need `--yes`; `--dry-run` prints the requests. Setup and limits in `docs/asc.md`. Not yet run live |
+| `bin/asc.py <command>` | App Store Connect API client: reads builds, versions and TestFlight feedback; creates a version, sets What's New, attaches a build, starts an Xcode Cloud build, submits, and upserts Game Center items. Writes need `--yes`; `--dry-run` prints the requests. Setup and limits in `docs/asc.md`. Reads run live 2026-12-09; no write has |
 | `lib/app_config.py <repo>` | Reads `<repo>/.claude/app.json`, prints shell assignments; rejects unknown keys |
 | `templates/app/` | The standard files a new app starts with; `__APP__`-style placeholders |
 | `agents/` | Joe's subagents; `~/.claude/agents/*.md` are symlinks to these |

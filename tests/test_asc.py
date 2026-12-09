@@ -380,6 +380,17 @@ class ReadTests(unittest.TestCase):
         self.assertFalse(any("/RN/" in u for u in asked))
         self.assertIn(f"newest {asc.RUN_LOOKUPS} runs", out)
 
+    def test_builds_ask_no_later_product_once_resolved(self):
+        runs = [item("ciBuildRuns", "R41", number=41, sourceCommit={"commitSha": "sha41"})]
+        code, _, _, fake = run(["builds", "com.x.app"], [
+            APP,
+            ("GET", "/v1/builds", {"data": [item("builds", "B1", version="41", processingState="VALID", expired=False)]}),
+            ("GET", "/v1/ciProducts?", {"data": [item("ciProducts", "P1"), item("ciProducts", "P2")]}),
+            ("GET", "/v1/ciProducts/P1/buildRuns", {"data": runs}),
+            ("GET", "/v1/ciBuildRuns/R41/builds", {"data": [item("builds", "B1")]})])
+        self.assertEqual(code, 0)
+        self.assertFalse(any("/v1/ciProducts/P2/" in c[1] for c in fake.calls))
+
     def test_builds_first_request(self):
         code, out, _, fake = self.builds_run([], {})
         self.assertIn("filter[app]=A1&sort=-uploadedDate&limit=10", fake.calls[1][1])
@@ -840,6 +851,11 @@ class DryRunTests(unittest.TestCase):
             if expect:
                 self.assertIn(expect, out, name)
                 self.assertIn("nothing is sent", out, name)
+
+    def test_builds_dry_run_prints_the_per_run_request(self):
+        code, out, _ = dry(["builds", "com.x.app"])
+        self.assertEqual(code, 0)
+        self.assertIn("GET " + BASE + "/v1/ciBuildRuns/{ci-build-run-id}/builds", out)
 
 
 if __name__ == "__main__":

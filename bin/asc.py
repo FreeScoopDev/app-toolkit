@@ -440,7 +440,10 @@ def cmd_builds(api, args):
         return
     wanted = {b["id"] for b in doc["data"]}
     lookups = 0
+    # An app normally has one Xcode Cloud product; with more, they are walked in turn under one shared cap.
     for product in products["data"]:
+        if wanted <= set(commits) or lookups >= RUN_LOOKUPS:
+            break
         runs = api.get_all(f"/v1/ciProducts/{product['id']}/buildRuns", {"sort": "-number", "limit": 200}, limit=200)
         for run in runs["data"]:
             if wanted <= set(commits) or lookups >= RUN_LOOKUPS:

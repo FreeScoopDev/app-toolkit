@@ -4,10 +4,12 @@ A client for the App Store Connect API, so Claude can do the release steps
 Joe does by hand: read builds and versions, paste What's New, attach the
 build, start Release Flow, submit, and enter Game Center items.
 
-**Status: not proven.** No command has run against Apple yet, because the key
-it needs does not exist. Every endpoint was checked against Apple's API
-documentation on 2026-12-09, and the tests check the requests it builds, but
-the first live run of each command is still a test. Use `--dry-run` first.
+**Status: reads proven, writes not.** The five read commands (`apps`,
+`versions`, `builds`, `testflight-feedback`, `whats-new`) ran against Apple on
+2026-12-09. No write command has: every write endpoint was checked against
+Apple's API documentation that day, and the tests check the requests it
+builds, but the first live run of each write is still a test. Use `--dry-run`
+first.
 
 ## One-time setup (Joe)
 
@@ -127,8 +129,8 @@ Unproven until a first live run, because Apple's documentation leaves them
 open: the inline `${new-version}` id used when creating a Game Center item
 (the schema requires a version to be created with the item and shows no
 example); whether an App Manager team key may start an Xcode Cloud build and
-read TestFlight feedback (Apple's role table covers the website, not the
-API); and whether promotional text can be changed through the API on a live
+read TestFlight feedback (reading feedback worked on 2026-12-09; starting a
+build is untried; Apple's role table covers the website, not the API); and whether promotional text can be changed through the API on a live
 version (the website allows it).
 
 ## How "Shipping a version" would change
