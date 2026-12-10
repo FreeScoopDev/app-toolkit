@@ -47,6 +47,9 @@ python3 -m py_compile "$K"/lib/*.py && ok "python compiles"
 # bin/asc.py: request building and token signing, no network (needs the openssl command).
 if out=$(PYTHONDONTWRITEBYTECODE=1 python3 "$K/tests/test_asc.py" 2>&1); then ok "asc.py unit tests ($(grep -o 'Ran [0-9]* tests' <<<"$out"))"
 else bad "asc.py unit tests: $out"; fi
+# bin/scorecard.py: invented reports, no network.
+if out=$(PYTHONDONTWRITEBYTECODE=1 python3 "$K/tests/test_scorecard.py" 2>&1); then ok "scorecard.py unit tests ($(grep -o 'Ran [0-9]* tests' <<<"$out"))"
+else bad "scorecard.py unit tests: $out"; fi
 # Templates: compiled in memory, since a __pycache__ there would be copied into every new app.
 for f in "$K"/templates/app/scripts/*.py; do
   python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$f" || bad "python syntax: $f"
