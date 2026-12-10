@@ -4,8 +4,11 @@ One page a week that says how each app is doing: downloads, trials started
 and subscribers, from Apple's daily sales and subscription reports. It only
 reads. It is run by hand; nothing is scheduled.
 
-**Status: not run live yet.** The report layouts and Apple's answers come from
-Apple's documentation, and the tests use invented reports.
+**Status: run live once, on 2026-12-10.** All three reports, their columns,
+the trial start event and the "no sales" and "not available yet" answers were
+as the script expects. Not seen live yet, so still from Apple's documentation:
+the trial-to-paid and cancel events, and any count in billing retry or grace
+period.
 
 ## Setup (once)
 
@@ -42,7 +45,9 @@ Apple's documentation, and the tests use invented reports.
    ```
 
    `rows` picks what to show. The Apple ID and SKU are on the app's **App
-   Information** page. A new app needs no code.
+   Information** page. A new app needs no code. An ID or SKU that disagrees
+   with Apple's report is an error, and an app that is in no report at all
+   gets a line saying so, because either would otherwise read as zero.
 
 ## Running it
 
@@ -51,7 +56,9 @@ Apple's documentation, and the tests use invented reports.
 ```
 
 With no date it reports the last complete week, from 8 a.m. Pacific on Monday
-(before that, the week before). `--week YYYY-MM-DD` reports the week holding
+(before that, the week before). Sunday's subscription report can come later
+than that: if the page says it is not available yet, run it again later in the
+day. `--week YYYY-MM-DD` reports the week holding
 that date. `--dry-run` prints the requests, sends nothing and needs no
 credentials.
 
