@@ -283,6 +283,15 @@ class MissingTests(Base):
         self.write("scorecard-apps.json", [PLOW])
         self.assertNotIn("Check its Apple ID", self.run_card(Apple({("SUBSCRIPTION_EVENT", MONDAY): day}))[1])
 
+    def test_the_apple_id_note_is_not_shown_wrongly(self):
+        self.assertNotIn("Check its Apple ID", self.run_card(Apple({k: (401, b"") for k in sc.REPORTS}))[1])
+        # A week of nothing but purchases, one of them with the app's own SKU as its product ID.
+        self.write("scorecard-apps.json", [GAME])
+        day = sales(MONDAY, ("333", "pack", "game-sku", "IA1", 4), ("334", "game-sku", "game-sku", "IA1", 1))
+        code, page, _ = self.run_card(Apple({("SALES", MONDAY): day}))
+        self.assertEqual((code, self.row(page, "Pack purchases", "Example Game")[0]), (0, "5"))
+        self.assertNotIn("Check its Apple ID", page)
+
     def test_cached_days_still_count_after_a_refusal(self):
         day = sales(MONDAY, (PLOW["apple_id"], "plow-sku", " ", "1F", 5))
         self.run_card(Apple({("SALES", MONDAY): day}))
@@ -309,6 +318,15 @@ class WeekTests(Base):
         self.assertEqual(self.pick(at=at(9, 7)), date(2026, 2, 23))  # Monday, too early
         self.assertEqual(self.pick(at=at(9, 8)), MONDAY)
         self.assertEqual(self.pick(at=at(15, 23)), MONDAY)           # the next Sunday
+
+    def test_the_clock_is_read_in_pacific_time(self):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):  # Monday in UTC and New York, still Sunday in California
+                return datetime(2026, 3, 9, 6, 30, tzinfo=ZoneInfo("UTC")).astimezone(tz)
+        with mock.patch.object(sc, "datetime", Clock):
+            self.assertEqual(self.run_card(now=None)[0], 2)  # the week of Mar 2 is not over
+            self.assertIn("Feb 23 to Mar 1", self.run_card(argv=[], now=None)[1])
 
     def test_refused(self):
         for argv, text in ((["--week", "2026-03-11"], "not over yet"), (["--week", "March 4"], "takes a date")):
@@ -499,6 +517,20 @@ class RequestTests(Base):
         body = json.dumps({"errors": [{"detail": detail}]}).encode()
         page = self.run_card(Apple({"SALES": (400, body)}))[1]  # run_card looks for every secret
         self.assertIn("answered 400: (hidden) (hidden) (hidden) (hidden)", page)
+
+    def test_a_secret_is_hidden_before_the_text_is_cut(self):
+        body = json.dumps({"errors": [{"detail": "x" * 295 + SECRETS["vendor_number"] + "y" * 400}]}).encode()
+        page = self.run_card(Apple({"SALES": (400, body)}))[1]
+        self.assertIn("x" * 295 + "(hidd\n", page)
+
+    def test_a_secret_inside_another_is_hidden_whole(self):
+        self.write("reports.json", {**SECRETS, "key_id": "KEY", "issuer_id": "KEYLONGER", "key_path": self.key})
+        body = json.dumps({"errors": [{"detail": "KEYLONGER"}]}).encode()
+        self.assertIn("answered 400: (hidden)\n", self.run_card(Apple({"SALES": (400, body)}))[1])
+
+    def test_a_secret_is_hidden_in_an_error(self):
+        with mock.patch.object(sc, "load_apps", mock.Mock(side_effect=sc.Fail(" ".join(SECRETS.values())))):
+            self.assertEqual(self.run_card()[2], "(hidden) (hidden) (hidden)\n")
 
     def test_signs_with_the_named_key(self):
         ec = subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout"],

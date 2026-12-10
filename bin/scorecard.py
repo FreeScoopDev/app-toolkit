@@ -265,7 +265,7 @@ def count_sales(rows, app):
                 raise Fail(f"The SKU for {app['name']} in scorecard-apps.json is not the one in Apple's report.", 2)
             if kind in FIRST_DOWNLOADS:
                 out["downloads"] += number(row, "Units")
-        elif row[norm("SKU")] == app["sku"]:
+        elif row[norm("SKU")] == app["sku"] and not row[norm("Parent Identifier")]:
             # Same for a wrong Apple ID: every download would be skipped.
             raise Fail(f"The Apple ID for {app['name']} in scorecard-apps.json is not the one in Apple's report.", 2)
         elif kind == PURCHASE and row[norm("Parent Identifier")] == app["sku"]:
@@ -371,6 +371,7 @@ class Store:
     def mentions(self, app):
         """Whether the app is in any report read so far, under whatever row."""
         return any(app["apple_id"] in (row.get("apple identifier"), row.get("app apple id"))
+                   or row.get("parent identifier") == app["sku"]
                    for found in self.seen.values() if not isinstance(found, str) for row in found)
 
     def load(self, kind, day):
@@ -541,7 +542,7 @@ def build_page(apps, monday, store):
                 problems.setdefault(("SUBSCRIPTION", str(e)), set()).add(sunday)
                 notes.append(f"On Sunday: {DASH} paying, {DASH} in trial.")
         notes.append(trend_line(rows))
-        if not store.mentions(app):
+        if not problems and not store.mentions(app):
             notes.append(f"Apple's reports for these {len(weeks)} weeks hold nothing at all for this app. Check its Apple "
                          "ID in scorecard-apps.json.")
 

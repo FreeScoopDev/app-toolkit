@@ -4,11 +4,9 @@ One page a week that says how each app is doing: downloads, trials started
 and subscribers, from Apple's daily sales and subscription reports. It only
 reads. It is run by hand; nothing is scheduled.
 
-**Status: run live once, on 2026-12-10.** All three reports, their columns,
-the trial start event and the "no sales" and "not available yet" answers were
-as the script expects. Not seen live yet, so still from Apple's documentation:
-the trial-to-paid and cancel events, and any count in billing retry or grace
-period.
+**Status: run live once, on 2026-12-10.** The requests, the report columns and
+Apple's "no sales" and "not available yet" answers work as expected. Event
+names come from Apple's documentation.
 
 ## Setup (once)
 
