@@ -31,9 +31,10 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+sys.dont_write_bytecode = True  # the import below would write into this git checkout
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import asc  # noqa: E402  (bin/asc.py: credentials check, signed token, no redirects)
 
@@ -93,7 +94,7 @@ class Missing(Exception):
 def expand(path, env):
     """~ from the given environment, so tests never touch the real home."""
     home = env.get("HOME") or os.path.expanduser("~")
-    return os.path.join(home, path[2:]) if path.startswith("~/") else path
+    return home + path[1:] if path == "~" or path.startswith("~/") else path
 
 
 def refuse_git_folder(path, what):
@@ -135,10 +136,12 @@ def load_apps(env):
         unknown = set(item) - {"name", "apple_id", "sku", "rows"}
         if unknown:
             raise Fail(f"{path}: app {i} has unknown keys: {', '.join(sorted(unknown))}.", 2)
-        app = {k: str(item.get(k, "")).strip() for k in ("name", "apple_id", "sku")}
+        app = {k: str(item.get(k) or "").strip() for k in ("name", "apple_id", "sku")}
         empty = [k for k, v in app.items() if not v]
         if empty:
             raise Fail(f"{path}: app {i} is missing: {', '.join(empty)}.", 2)
+        if not re.fullmatch(r"[0-9]+", app["apple_id"]):
+            raise Fail(f"{path}: app {i}'s apple_id must be digits only.", 2)
         rows = item.get("rows")
         if not isinstance(rows, list) or not rows or any(r not in ROWS for r in rows):
             raise Fail(f"{path}: app {i} needs rows, a list from: {', '.join(ROWS)}.", 2)
@@ -262,6 +265,9 @@ def count_sales(rows, app):
                 raise Fail(f"The SKU for {app['name']} in scorecard-apps.json is not the one in Apple's report.", 2)
             if kind in FIRST_DOWNLOADS:
                 out["downloads"] += number(row, "Units")
+        elif row[norm("SKU")] == app["sku"]:
+            # Same for a wrong Apple ID: every download would be skipped.
+            raise Fail(f"The Apple ID for {app['name']} in scorecard-apps.json is not the one in Apple's report.", 2)
         elif kind == PURCHASE and row[norm("Parent Identifier")] == app["sku"]:
             out["purchases"] += number(row, "Units")
     return out
@@ -362,6 +368,11 @@ class Store:
             raise Missing(found)
         return found
 
+    def mentions(self, app):
+        """Whether the app is in any report read so far, under whatever row."""
+        return any(app["apple_id"] in (row.get("apple identifier"), row.get("app apple id"))
+                   for found in self.seen.values() if not isinstance(found, str) for row in found)
+
     def load(self, kind, day):
         path = os.path.join(self.cache, f"{kind}-{day.isoformat()}.tsv.gz")
         try:
@@ -443,7 +454,7 @@ def week_total(store, kind, monday, count, problems):
 
 
 def needed_kinds(apps):
-    """Report types in the order they are fetched; the subscriber one is for Sunday only."""
+    """Report types in the order --dry-run prints them; the subscriber one is for Sunday only."""
     rows = {r for app in apps for r in app["rows"]}
     kinds = ["SALES"] if rows & {"downloads", "purchases"} else []
     return kinds + (["SUBSCRIPTION_EVENT", "SUBSCRIPTION"] if "subscriptions" in rows else [])
@@ -530,6 +541,9 @@ def build_page(apps, monday, store):
                 problems.setdefault(("SUBSCRIPTION", str(e)), set()).add(sunday)
                 notes.append(f"On Sunday: {DASH} paying, {DASH} in trial.")
         notes.append(trend_line(rows))
+        if not store.mentions(app):
+            notes.append(f"Apple's reports for these {len(weeks)} weeks hold nothing at all for this app. Check its Apple "
+                         "ID in scorecard-apps.json.")
 
         lines += ["", f"## {app['name']}", ""] + table_lines(rows)
         for note in filter(None, notes):

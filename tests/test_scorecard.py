@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,8 @@ spec.loader.exec_module(sc)
 
 MONDAY = date(2026, 3, 2)
 SUNDAY = date(2026, 3, 8)
-NOW = datetime(2026, 3, 11, 12, tzinfo=ZoneInfo(sc.PACIFIC))
+PACIFIC = ZoneInfo("America/Los_Angeles")
+NOW = datetime(2026, 3, 11, 12, tzinfo=PACIFIC)
 PLOW = {"name": "Example Plow", "apple_id": "1111111111", "sku": "plow-sku", "rows": ["downloads", "subscriptions"]}
 GAME = {"name": "Example Game", "apple_id": "2222222222", "sku": "game-sku", "rows": ["downloads", "purchases"]}
 SECRETS = {"key_id": "KEYIDSECRET", "issuer_id": "issuer-secret-uuid", "vendor_number": "87654321"}
@@ -220,6 +222,19 @@ class MissingTests(Base):
         self.check_missing(gzip.compress(text + b"APPLE\tx\n"), "a row has fewer columns")
         self.check_missing(sales(MONDAY, (PLOW["apple_id"], "plow-sku", " ", "1F", 5)), 'a row\'s "Begin Date" is another day')
 
+    def test_missing_column_in_each_subscription_report(self):
+        for kind, good, column in (("SUBSCRIPTION_EVENT", events(SUNDAY), "Quantity"),
+                                   ("SUBSCRIPTION", subscribers(), "Grace Period")):
+            text = gzip.decompress(good).replace(column.encode(), b"Other")
+            code, page, _ = self.run_card(Apple({(kind, SUNDAY): gzip.compress(text)}))
+            self.assertEqual(code, 1)
+            self.assertIn(f'Mar 8: the report has no column named "{column}"', page)
+
+    def test_tolerated_layouts(self):
+        text = gzip.decompress(sales(SUNDAY, (PLOW["apple_id"], "plow-sku", " ", "1F", "5.00")))
+        raw = gzip.compress(b"\xef\xbb\xbf" + text.replace(b"\n", b"\r\n"))
+        self.assertEqual(self.row(self.run_card(Apple({("SALES", SUNDAY): raw}))[1], "Downloads")[0], "5")
+
     def test_a_missing_day_in_an_earlier_week(self):
         day = MONDAY - timedelta(days=14)
         code, page, _ = self.run_card(Apple({("SALES", day): NOT_READY, ("SALES", day + timedelta(days=1)): NOT_READY}))
@@ -256,6 +271,26 @@ class MissingTests(Base):
         self.assertEqual(code, 2)
         self.assertIn("The SKU for Example Game", err)
 
+    def test_wrong_apple_id_is_not_a_zero(self):
+        self.write("scorecard-apps.json", [{**PLOW, "apple_id": "1111111112"}])
+        code, _, err = self.run_card(Apple({("SALES", MONDAY): sales(MONDAY, (PLOW["apple_id"], "plow-sku", " ", "7F", 5))}))
+        self.assertEqual(code, 2)
+        self.assertIn("The Apple ID for Example Plow", err)
+        shutil.rmtree(self.cache)
+        # With no sales row to compare, the page says the app is nowhere.
+        day = events(MONDAY, (PLOW["apple_id"], "Cancel", " ", 1))
+        self.assertIn("Check its Apple ID", self.run_card(Apple({("SUBSCRIPTION_EVENT", MONDAY): day}))[1])
+        self.write("scorecard-apps.json", [PLOW])
+        self.assertNotIn("Check its Apple ID", self.run_card(Apple({("SUBSCRIPTION_EVENT", MONDAY): day}))[1])
+
+    def test_cached_days_still_count_after_a_refusal(self):
+        day = sales(MONDAY, (PLOW["apple_id"], "plow-sku", " ", "1F", 5))
+        self.run_card(Apple({("SALES", MONDAY): day}))
+        self.write("scorecard-apps.json", [{**PLOW, "rows": ["downloads"]}])
+        code, page, _ = self.run_card(Apple({("SALES", MONDAY - timedelta(days=28)): (401, b"")}))
+        self.assertEqual(code, 1)
+        self.assertNotIn("Mar 2 to", page.split("Missing:")[1])  # Mar 2 was read from the cache
+
 
 class WeekTests(Base):
     def pick(self, text=None, at=NOW):
@@ -270,7 +305,7 @@ class WeekTests(Base):
         self.assertEqual(sc.week_title(date(2026, 2, 23)), "Feb 23 to Mar 1, 2026")
 
     def test_default_week(self):
-        at = lambda d, h: datetime(2026, 3, d, h, tzinfo=ZoneInfo(sc.PACIFIC))
+        at = lambda d, h: datetime(2026, 3, d, h, tzinfo=PACIFIC)
         self.assertEqual(self.pick(at=at(9, 7)), date(2026, 2, 23))  # Monday, too early
         self.assertEqual(self.pick(at=at(9, 8)), MONDAY)
         self.assertEqual(self.pick(at=at(15, 23)), MONDAY)           # the next Sunday
@@ -281,7 +316,7 @@ class WeekTests(Base):
             code, _, err = self.run_card(apple, argv)
             self.assertEqual((code, apple.calls), (2, []))
             self.assertIn(text, err)
-        sunday_night = datetime(2026, 3, 8, 23, tzinfo=ZoneInfo(sc.PACIFIC))
+        sunday_night = datetime(2026, 3, 8, 23, tzinfo=PACIFIC)
         self.assertEqual(self.run_card(now=sunday_night)[0], 2)
 
     def test_the_days_asked_for(self):
@@ -335,6 +370,32 @@ class FileTests(Base):
             self.assertEqual((code, apple.calls), (2, []))
             self.assertIn("inside a git repository", err)
         self.assertEqual(os.listdir(repo), [".git"])
+        with self.assertRaises(sc.Fail):
+            sc.open_cache(os.path.join(repo, "cache"), time.time())
+        self.assertEqual(os.listdir(repo), [".git"])
+
+    def test_only_the_owner_can_read_the_files(self):
+        self.run_card(Apple({("SALES", MONDAY): sales(MONDAY)}))
+        for path in (self.cache, os.path.join(self.cache, "SALES-2026-03-02.tsv.gz"),
+                     os.path.join(self.pages, "2026-03-02.md")):
+            self.assertEqual(os.stat(path).st_mode & 0o077, 0, path)
+
+    def test_a_folder_that_cannot_be_made(self):
+        self.env["SCORECARD_DIR"] = self.key  # a file
+        code, _, err = self.run_card()
+        self.assertEqual(code, 1)
+        self.assertIn("Could not read or write a file: ", err)  # run_card checks the key path is hidden
+
+    def test_no_bytecode_beside_the_script(self):
+        copy = os.path.join(self.home, "bin")
+        os.mkdir(copy)
+        for name in ("asc.py", "scorecard.py"):
+            shutil.copy(os.path.join(HERE, "..", "bin", name), copy)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        run = subprocess.run([sys.executable, os.path.join(copy, "scorecard.py"), "--dry-run"],
+                             env={**env, "HOME": self.home}, capture_output=True)
+        self.assertEqual(run.returncode, 0)
+        self.assertEqual(sorted(os.listdir(copy)), ["asc.py", "scorecard.py"])
 
 
 class ConfigTests(Base):
@@ -347,6 +408,7 @@ class ConfigTests(Base):
     def test_credentials(self):
         good = {**SECRETS, "key_path": self.key}
         for change, text in (({"vendor_number": ""}, "vendor_number"), ({"vendor_number": "8765432187654321"}, "8 or 9"),
+                             ({"vendor_number": "8765432"}, "8 or 9"),
                              ({"key_id": ""}, "key_id"), ({"key_path": "/nowhere.p8"}, "key file")):
             self.write("reports.json", {**good, **change})
             self.refused(text)
@@ -368,6 +430,8 @@ class ConfigTests(Base):
 
     def test_apps(self):
         for data, text in (([], "list of apps"), ([{**PLOW, "sku": ""}], "missing: sku"),
+                           ([{**PLOW, "apple_id": None}], "missing: apple_id"),
+                           ([{**PLOW, "apple_id": "id1111111111"}], "digits only"),
                            ([{**PLOW, "rows": ["download"]}], "needs rows"), ([{**PLOW, "id": 1}], "unknown keys")):
             self.write("scorecard-apps.json", data)
             self.refused(text)
@@ -389,7 +453,19 @@ class RequestTests(Base):
             self.assertEqual(lines[0], "GET https://api.appstoreconnect.apple.com/v1/salesReports?filter[vendorNumber]="
                              "{vendor-number}&filter[reportType]=SALES&filter[reportSubType]=SUMMARY&filter[frequency]="
                              "DAILY&filter[reportDate]=2026-02-02&filter[version]=1_0")
+            # The per-customer report is never asked for.
+            self.assertEqual([l.split("filter[reportType]=")[1] for l in (lines[35], lines[70])], [
+                "SUBSCRIPTION_EVENT&filter[reportSubType]=SUMMARY&filter[frequency]=DAILY&filter[reportDate]=2026-02-02"
+                "&filter[version]=1_3",
+                "SUBSCRIPTION&filter[reportSubType]=SUMMARY&filter[frequency]=DAILY&filter[reportDate]=2026-03-08"
+                "&filter[version]=1_3"])
+            self.assertEqual({l.split("filter[reportType]=")[1].split("&")[0] for l in lines},
+                             {"SALES", "SUBSCRIPTION_EVENT", "SUBSCRIPTION"})
         self.assertFalse(os.path.exists(self.cache))
+        self.write("scorecard-apps.json", [GAME])
+        out = io.StringIO()
+        sc.main(["--dry-run", "--week", "2026-03-04"], env=self.env, get=None, out=out, now=NOW)
+        self.assertEqual(len(out.getvalue().splitlines()), 35)
 
     def test_http_get(self):
         seen = []
@@ -438,6 +514,22 @@ class RequestTests(Base):
         self.assertEqual((code, len(sent)), (0, 71))
         self.assertEqual({t.count(".") for _, t in sent}, {2})
         self.assertTrue(all("filter[vendorNumber]=87654321&" in u for u, _ in sent))
+
+    def test_token_is_renewed_before_it_expires(self):
+        clock, made = [1_700_000_000.0], []
+
+        def fake(url, token):
+            clock[0] += 60  # a slow answer
+            return NO_SALES
+
+        def make(creds):
+            made.append(clock[0])
+            return "t"
+        with mock.patch.object(sc, "http_get", fake), mock.patch.object(sc.asc, "make_token", make), \
+                mock.patch.object(sc.time, "time", lambda: clock[0]):
+            self.assertEqual(self.run_card_live()[0], 0)
+        self.assertEqual(len(made), 8)  # 71 minutes, one token per 10 requests
+        self.assertTrue(all(b - a <= sc.asc.TOKEN_SECONDS for a, b in zip(made, made[1:])))
 
     def run_card_live(self):
         out, err = io.StringIO(), io.StringIO()
