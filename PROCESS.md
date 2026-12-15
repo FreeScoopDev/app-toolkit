@@ -198,6 +198,12 @@ ship.** Its description starts with a **Ship Card**:
   regression card includes the release-checker's **For the regression QA
   card** steps (Dynamic Type at the largest sizes, contrast in light and dark
   mode), which can only be checked on a device.
+- **QA pre-pass**, for an app that has one (its `CLAUDE.md` says so; PlowR:
+  `scripts/qa_prepass.sh <commit>`): Claude runs it on the release branch's
+  head and gives the result, check by check, with the run folder. A failing
+  check is fixed through "Every change" or listed as a known issue Joe
+  accepts. The steps the app's pre-pass document marks device only are
+  listed as **untested**, unless Joe ran them: a pass never covers them.
 - **Console steps**: anything only Joe can do (a CloudKit schema deploy, an
   App Store Connect product), written as exact clicks. Omitted when none.
 - **Release check**: the `release-checker` report.
@@ -230,6 +236,10 @@ Joe then:
    must be the release PR's merge commit, or it carries changes the Ship Card
    never listed. A mismatch means no QA on that build; Claude lists the extra
    commits and the next step is a fresh build or a fresh cut.
+   Once the commit is confirmed, Claude runs the QA pre-pass again on that
+   merge commit, for an app that has one, and puts the result on the Ship
+   Card in place of the branch's: that commit is what the build was made
+   from.
 4. Installs it from TestFlight, works through the QA cards, and tells Claude
    which passed and which failed ("all passed" is enough). Claude sets each
    card to Passed or Failed in Notion, and puts the build number, the checked
