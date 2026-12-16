@@ -136,8 +136,9 @@ required check is green, in every repo, `app-toolkit` included (Joe,
 PR still wait for Joe's own **Squash and merge**, and Claude says so in the
 description:
 
-- **The release PR.** Merging it is Joe's decision to ship (see "Shipping a
-  version"). Unchanged.
+- **The release PR.** Merging it is Joe's approval of the Ship Card, and
+  nothing is uploaded until he then says "ship it" (see "Shipping a
+  version").
 - **Help PRs** (`HELP.md`): they publish to a live site with no critic
   round, so they stay Joe's merge until he says otherwise.
 
@@ -164,7 +165,33 @@ Why `changelog.d/`: every open PR used to add its entry at the same line of
 `CHANGELOG.md`, so the second to land always conflicted (Wockett #90, #91,
 #92 in one afternoon), and a conflicted PR cannot auto-merge.
 
-## Shipping a version: Joe's steps
+## Shipping a version
+
+One flow for every app, built on the toolkit's ship command, `bin/ship.sh`
+(`docs/ship.md`), which the app's `.claude/app.json` configures in its `ship`
+section. Claude runs it; it never submits for review. An app whose
+`app.json` has no `ship` section has not moved to it yet (today: Wockett),
+and follows "Xcode Cloud Release Flow (until the app moves to ship.sh)" at
+the end of this section instead of "ship it".
+
+**Joe's steps, all of them:**
+
+1. **Approves the wording on the Ship Card**: What's New and What to Test
+   go to App Store Connect exactly as written there.
+2. **Merges the release PR.** It is never auto-merged.
+3. **Says "ship it"** when Claude asks, after doing the console steps, if
+   the Ship Card lists any.
+4. **QA on a device**: installs the build from TestFlight, works through
+   the QA cards, and tells Claude which passed and which failed ("all
+   passed" is enough).
+5. **Presses Submit in App Store Connect himself**: first the Help Content
+   **Needs your call** view in Notion (each row Approved, Keep as is or
+   Draft an update, `HELP.md`), then the version page link Claude gave him
+   → check it → **Add for Review** → **Submit**. Tells Claude "submitted".
+
+Everything else is Claude's, below. Claude asks Joe for what only he can
+see or do (new crashes in Organizer, TestFlight feedback, a CloudKit schema
+export) as a question, not as a step.
 
 **Before the release PR, crashes and feedback.** Claude runs the
 `crash-triage` agent on every crash file in `~/Desktop/Apps/crashlogs/`
@@ -176,19 +203,29 @@ since the last version) and new TestFlight feedback (App Store Connect →
 the app → TestFlight → Feedback). Each real problem goes back through "Every
 change" before the cut, or onto the Ship Card as a known issue Joe accepts.
 Nothing new is a fine answer, and the Ship Card says so. This replaces the
-weekly QA pass, which ran on a timer with nothing new to read.
+weekly QA pass, which ran on a timer with nothing new to read. Claude also
+runs `bin/ship-status.sh <repo>` (`docs/ship.md`, "ship-status") and deals
+with, or tells Joe, each FLAG it prints: an untagged build, a live version
+with no tag, or an unfinished ship belongs to the last release, not this one.
 
 Claude opens the **release PR**: it moves every `changelog.d/` entry into
 `CHANGELOG.md` under the new version's headings, deletes those files (the
-README stays), bumps `MARKETING_VERSION`, and runs the `release-checker`
+README stays), bumps the version, bumps the build number with the app's
+bump script (see "Tags and build numbers"), and runs the `release-checker`
 agent. For an app that syncs with CloudKit, Claude also asks Joe for an export
 of the Production schema (CloudKit Console → the container → Production →
 Export Schema…) and checks it with `bin/cloudkit-schema-check.sh`. When
 Production lacks a field the models need, a record of that type that sets it
 can't sync from a TestFlight or App Store build (every record of the type, for
 a field that's always set), and nothing in the code shows it (PlowR 1.2.0 had
-ten). **The release PR is never auto-merged. Merging it is Joe's decision to
-ship.** Its description starts with a **Ship Card**. Each part is written
+ten). An app whose `ship` section requires the export (`requiredIfChanged`)
+commits it in the release PR, and its ship stops without it. On the release
+PR's head Claude runs **`bin/ship.sh <repo> --rehearse`** (through the app's
+wrapper), from a clean worktree of the branch: every check, the tests, the
+build, and the export, with nothing uploaded, tagged, or kept. A failure is
+fixed before the merge. **The release PR is never auto-merged. Merging it
+is Joe's approval of the Ship Card.** Its description starts with a **Ship
+Card**. Each part is written
 under its own heading, with exactly the heading text below (any level), so
 every part ends where the next heading starts; a part that is omitted has no
 heading:
@@ -202,11 +239,14 @@ heading:
   card** steps (Dynamic Type at the largest sizes, contrast in light and dark
   mode), which can only be checked on a device.
 - `QA pre-pass`, for an app that has one (its `CLAUDE.md` says so; PlowR:
-  `scripts/qa_prepass.sh <commit>`): Claude runs it on the release branch's
+  `scripts/qa_prepass.sh <commit>`, which `--rehearse` runs): Claude runs it on the release branch's
   head and gives the result, check by check, with the run folder. A failing
   check is fixed through "Every change" or listed as a known issue Joe
   accepts. The steps the app's pre-pass document marks device only are
   listed as **untested**, unless Joe ran them: a pass never covers them.
+- `Rehearsal`: the `--rehearse` report line (version, build, commit, and
+  the `.ipa` size, compared with the last release's), and any
+  `REHEARSAL WARNING` line it printed.
 - `Console steps`: anything only Joe can do (a CloudKit schema deploy, an
   App Store Connect product), written as exact clicks. Omitted when none.
 - `Release check`: the `release-checker` report.
@@ -217,20 +257,166 @@ heading:
 Note: `bin/ship.sh --prepare` sends the What's New and What to Test parts of
 the merged card to App Store Connect exactly as written, so both are plain
 text: no Markdown or HTML (`docs/ship.md` has the format and what is refused).
-An edit to the description after the merge stops it unless Joe accepts it.
+An edit to the description after the merge stops it unless Joe accepts it,
+so for an app on `ship.sh` Claude never edits the description after the
+merge: anything learned later goes in a comment on the PR and on the Notion
+Releases row.
 
 After the release sync has made the Notion Releases row, Claude spawns the
 `help-drafter` agent with the app, repo path, version, release PR and that
 row's URL. It drafts the help changes the release needs into the Help Content
 database for Joe; nothing reaches a site until he approves (`HELP.md`).
 PlowR's in-app help ships in the build, so its rows need Joe's call before
-step 1.
+he merges the release PR.
 
-Joe then:
+**After the merge, "ship it".** When Joe merges the release PR, Claude asks
+him once: "Ship <App> <version> (build N)?". Until he says "ship it",
+Claude makes no upload and no App Store Connect write for that release.
+Then, without further questions:
 
-1. Merges the release PR.
-2. Does the console steps, if the Ship Card lists any.
-3. First, App Store Connect → Xcode Cloud → **Usage**: look at the hours
+1. Makes a fresh, detached worktree of the release PR's merge commit, never
+   Joe's folder: `git fetch`, then
+   `git worktree add --detach ~/Desktop/Apps/<App>-claude/ship-<version> <merge commit>`.
+2. Runs the ship there, through the app's wrapper: `bin/ship.sh <repo>
+   --prepare`. It checks HEAD is the release PR's merge commit on
+   `origin/main` and the build number is above every build App Store
+   Connect holds, runs the tests (and, for an app that has them, its extra
+   preflight checks, such as the QA pre-pass, again on that commit), builds
+   once, uploads, waits until the build is `VALID`, pushes the tag, then
+   creates the version, sets What's New, attaches the build, and sets What
+   to Test from the merged Ship Card. **Until `docs/asc.md` records a step
+   as run live, its first live use is made one step at a time**, each
+   result read before the next: first `bin/ship.sh <repo>` with no
+   `--prepare` (the upload, verify, and tag), then
+   `bin/ship.sh <repo> --prepare-only --step <step>` for `create-version`,
+   `whats-new`, `attach-build`, and `what-to-test`, in that order. After
+   each first live success Claude records it in `docs/asc.md` (a toolkit
+   PR).
+3. Confirms to Joe what is uploaded and filled in: version, build, commit,
+   tag, What's New and What to Test set, build attached, with the direct
+   link to the version page that the run printed, and the QA pre-pass
+   result for that commit where the app has one. The same goes on the
+   Notion Releases row (build number, commit), and the worktree is removed.
+
+**QA, Submit, and the Notion row.** When Joe reports QA, Claude sets each
+card to Passed or Failed in Notion, and puts the QA result on the Releases
+row. A failure goes back through "Every change"; the rebuild is a new
+release PR for the same version (build bumped, Ship Card updated), and the
+steps repeat from Joe's approval; its ship moves the tag to the new merge
+commit. When Joe says he submitted, Claude sets the Notion Releases row to
+`In Review` with the build number and the commit. When App Store Connect
+shows the version live (`bin/ship-status.sh`, or `asc.py versions`),
+Claude sets the row to `Published`. `bin/ship-status.sh` cannot read
+Notion: it prints a reminder for each live version, and Claude checks that
+row in Notion (the session-start report, which reads Notion, lists the open
+Releases rows).
+
+**Tags and build numbers.**
+
+- **Tag**: lightweight `v<version>`, where `<version>` is the app's own
+  version string (`v2.1.0`, `v1.22`), on the shipped commit. `bin/ship.sh`
+  pushes it at upload, once the build is `VALID`. It moves only when the
+  same version is shipped again (a rebuild after a QA failure), to the new
+  commit; no other tag is ever moved, and there are no extra build tags.
+  Claude never makes or moves a tag by hand, except where the two Xcode
+  Cloud paths below say so.
+- **Build number**: lives in the repo (the `.xcconfig` named by
+  `ship.xcode.versionFile`, or the Godot iOS preset's
+  `application/version`), and is bumped by the app's bump script
+  (`scripts/bump_build.sh`) in the release PR, before it merges, so the
+  merge commit carries it. It must be above every build App Store Connect
+  holds for the app: `bin/ship.sh` stops at preflight otherwise, and
+  nothing is ever reused or lowered.
+
+**When a ship stops.** The run's last line says which stage failed and,
+where there is one, the exact command to run next. Each mode below runs
+from the same ship worktree and repeats nothing already done:
+
+| What happened | What Claude runs |
+| --- | --- |
+| The build went up, but verify timed out or the upload tool reported an error | `bin/ship.sh <repo> --verify-only`: needs the upload marker of that commit; never builds or uploads; then tags |
+| A prepare write failed (the upload, verify, and tag are kept) | `bin/ship.sh <repo> --prepare-only` (or the `--step` the failure line names), once the cause is fixed |
+| The Ship Card was edited after the merge | Checks the card is still what Joe approved (asks him if anything changed), then adds `--accept-card-edit` |
+| Anything before the upload (a check, the tests, the build) | Fixes the cause through "Every change", which means a new release PR and Joe's approval again |
+
+**Engines.** The flow is the same; only these differ (`docs/ship.md` has
+the rest):
+
+| | Godot games | Native Swift apps |
+| --- | --- | --- |
+| Wrapper | `scripts/archive_ios.sh` | `scripts/ship.sh` |
+| Version | `project.godot`, `application/config/version` | `ship.xcode.versionFile` (`MARKETING_VERSION`) |
+| Build number | iOS preset, `application/version` | the same file (`CURRENT_PROJECT_VERSION`) |
+| Extra checks | Game Center and purchase plugin, the pack's contents | every shipped target; `ship.xcode.preflight` (QA pre-pass, CloudKit schema check) |
+| If the Mac cannot build | The release waits: there is no Xcode Cloud workflow for a Godot project | "The Xcode Cloud fallback" below |
+
+**The Xcode Cloud fallback** (a Swift app on `ship.sh` whose ship cannot
+build or sign on the Mac). Only when `bin/ship.sh` cannot build or sign on
+the Mac (the archive or export refused at signing, the Mac unavailable) and
+the release cannot wait for a fix; Claude says which, and Joe agrees.
+Everything before the build still applies: the merged Ship Card, the
+`release-checker` report, the crash step.
+
+1. Claude reads App Store Connect's highest build for the app
+   (`asc.py builds <app>`) and gives Joe a number above it: the build
+   number the release PR set, or that highest plus one if it is higher, so
+   the fallback build carries the release's own number where it can.
+2. Joe checks Xcode Cloud → **Usage** has hours left (one pool of 25 for
+   every app), then sets **Next Build Number** above it: App Store Connect →
+   Apps → the app → **Xcode Cloud** tab → **Settings** → **Build Number**
+   tab → **Edit** next to **Next Build Number** → the number Claude gave →
+   **Save**. Xcode Cloud numbers its builds from its own counter and never
+   reads the repo, so without this it may offer a number App Store Connect
+   already holds.
+3. Release Flow archives `main` as it is when started. If anything has
+   merged since the release PR, the build will not match; Claude says so
+   first, and the release needs a fresh cut. Otherwise Claude stops its own
+   PRs from merging (`gh pr merge <N> --disable-auto`) and Joe clicks
+   **Start Build** on Release Flow, then gives Claude the build number and
+   the commit from the Slack post.
+4. Claude runs `bin/release-build-check.sh <repo> <commit>`: the build
+   must be the release PR's merge commit. A mismatch means no QA on that
+   build. Claude re-queues its PRs' merges once the commit is confirmed.
+5. `ship.sh --prepare-only` cannot fill in App Store Connect for this
+   build (it expects the repo's build number), so Joe does it by hand, as
+   in the section below: new version → Add Build → paste What's New, and
+   What to Test on the build. Claude records on the Notion row and in a PR
+   comment that the build is a Release Flow fallback build, with its
+   number and commit.
+6. **The tag, by hand: the documented exception.** `bin/ship.sh
+   --verify-only` cannot tag this build: it needs the upload marker that
+   only ship.sh's own upload writes, and the repo's build number. Once the
+   commit is confirmed and the build is `VALID`, Claude pushes
+   `git push origin <merge commit>:refs/tags/v<version>` (lightweight). If
+   `v<version>` exists on another commit, this is a re-ship of the same
+   version and the push is `+<merge commit>:refs/tags/v<version>`, the one
+   forced push allowed, for that tag only.
+7. QA and Submit as above.
+8. **Back in line afterwards**: if the fallback build's number is not the
+   one the release PR set, the repo's build number is now below App Store
+   Connect's highest. The next release PR's bump then sets it past the
+   fallback build (`scripts/bump_build.sh <that build + 1>`) instead of
+   the plain +1. If it is forgotten, `bin/ship.sh` stops at preflight
+   ("not higher") before anything is built, and `bin/ship-status.sh` flags
+   it.
+
+**Never exercised** (2026-12-16): setting Next Build Number, a Release Flow
+build after any local upload, the hand tag in step 6, and the bump in step
+8. What has run: Release Flow builds and `bin/release-build-check.sh` on
+them, for every Swift release up to the move to `ship.sh`. Whether Xcode
+Cloud's counter moves by itself after a local upload is not documented by
+Apple, so step 2 assumes it does not.
+
+### Xcode Cloud Release Flow (until the app moves to ship.sh)
+
+For an app with no `ship` section (today: Wockett). Its build number comes
+from Xcode Cloud's counter, not the repo. Joe's steps 1 and 2 and Claude's
+steps up to the release PR are the same, except that there is no
+`--rehearse` and no `Rehearsal` part on the Ship Card, and the release PR
+bumps only the version. Then, in place of "ship it":
+
+1. Joe does the console steps, if the Ship Card lists any.
+2. First, App Store Connect → Xcode Cloud → **Usage**: look at the hours
    left this period. Every app shares one pool of 25, and it ran out around
    2026-10-10. If it is nearly empty, or Start Build is refused, tell Claude
    and follow "Release Flow unavailable" below. Otherwise App Store Connect →
@@ -248,22 +434,21 @@ Joe then:
    merge commit, for an app that has one, and puts the result on the Ship
    Card in place of the branch's: that commit is what the build was made
    from.
-4. Installs it from TestFlight, works through the QA cards, and tells Claude
-   which passed and which failed ("all passed" is enough). Claude sets each
-   card to Passed or Failed in Notion, and puts the build number, the checked
-   commit and the QA result on the Releases row. A failure goes back through
-   "Every change", then step 3 again.
-5. Reviews the Help Content **Needs your call** view in Notion and sets each
-   row Approved, Keep as is or Draft an update (`HELP.md`). Then App Store
-   Connect → Distribution → new version → Add Build → pastes What's New →
-   Add for Review → Submit. Tells Claude "submitted build N".
+3. QA on a device, as Joe's step 4 above. Claude puts the build number,
+   the checked commit and the QA result on the Releases row. A failure
+   goes back through "Every change", then step 2 again.
+4. Joe reviews the Help Content **Needs your call** view in Notion and sets
+   each row Approved, Keep as is or Draft an update (`HELP.md`). Then App
+   Store Connect → Distribution → new version → Add Build → pastes What's
+   New → Add for Review → Submit. Tells Claude "submitted build N".
 
-After step 5, Claude tags the build's commit `vX.Y` (lightweight) and pushes
-the tag, and sets the Notion Releases row to `In Review` with the build number
-and the commit the check confirmed.
+After step 4, Claude tags the build's commit `v<version>` (lightweight) and
+pushes the tag, sets the Notion Releases row to `In Review` with the build
+number and the commit the check confirmed, and to `Published` when App
+Store Connect shows the version live.
 
 **Release Flow unavailable** (Xcode Cloud down, or its hours used up): only
-the build in step 3 changes. Claude makes a fresh worktree of the release
+the build in step 2 changes. Claude makes a fresh worktree of the release
 PR's merge commit
 (`git worktree add --detach ~/Desktop/Apps/<App>-claude/release-<version> <merge commit>`)
 and Joe archives that folder in Xcode (Product → Archive → Distribute App),
@@ -274,8 +459,8 @@ still applies: the Ship Card, the `release-checker` report, the crash step,
 and `bin/release-build-check.sh <repo> <commit archived> --merge-commit <merge
 commit>`, with the merge commit passed explicitly, since no Slack post names
 one. Joe states which commit he archived, and the Ship Card records that the
-build is a manual archive (not Release Flow) and from which commit. PlowR 1.7.0 went out this way on 2026-10-11 with none of those, and the
-record had to be rebuilt afterwards.
+build is a manual archive (not Release Flow) and from which commit. PlowR 1.7.0 went out this way on 2026-10-11 with none of
+those, and the record had to be rebuilt afterwards.
 
 ## Token budget
 

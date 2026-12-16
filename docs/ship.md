@@ -4,17 +4,18 @@ Takes the release PR's merge commit to a processed TestFlight build and a
 `v<version>` tag, in one run, with no step by hand. Claude runs it after Joe
 says "ship it". It never submits for review: that stays Joe's click.
 
-**Status: slices 1 to 3: the Godot backend, the prepare stage, and the
-Xcode backend (native Swift apps; PlowR first, Wockett once PlowR has
-shipped this way).** The Xcode backend's first real run, a `--rehearse` of
-a Swift app on 2026-12-16, passed preflight (the QA pre-pass included), the
-unit tests, the archive, and the export; nothing was uploaded. Its upload
-and its App Store Connect writes have still never run live. Until a Swift
-app's first real ship, PROCESS.md's Release Flow steps still apply to it. No live run of
-the prepare stage yet: none of its `asc.py` writes has run live
-(`docs/asc.md`), so each one's first live run is a
-`--prepare-only --step <write>` on a real release, one at a time, with its
-output read before the next.
+**Status: slices 1 to 4: the Godot backend, the prepare stage, the Xcode
+backend (native Swift apps; PlowR first, Wockett once PlowR has shipped this
+way), and one release process for every app (PROCESS.md, "Shipping a
+version"), with `bin/ship-status.sh` below.** The Xcode backend's first real
+run, a `--rehearse` of a Swift app on 2026-12-16, passed preflight (the QA
+pre-pass included), the unit tests, the archive, and the export; nothing was
+uploaded. No upload through `bin/ship.sh` has run live yet, for any app,
+and none of the prepare stage's `asc.py` writes has (`docs/asc.md`), so the
+first live use of each is made one at a time on a real release, with its
+output read before the next: the upload as a run without `--prepare`, then
+each write as `--prepare-only --step <write>`. An app with no `ship` section
+still ships through Xcode Cloud Release Flow (PROCESS.md says how).
 
 ## How to run
 
@@ -138,8 +139,8 @@ failure prints: add it again only after checking the card again.
   heading may be at the same or a higher level, or be the other section's
   heading at any level; any other deeper heading (a sub-heading) is refused,
   since the text would stop short of what Joe read. So every other part of
-  the card (QA cards, QA pre-pass, Console steps, Release check, Crashes and
-  feedback) goes under its own heading, as PROCESS.md says: text after a
+  the card (QA cards, QA pre-pass, Rehearsal, Console steps, Release check,
+  Crashes and feedback) goes under its own heading, as PROCESS.md says: text after a
   section with no heading of its own would be sent as part of it.
 - The text is the section with the blank lines around it removed (Python's
   `strip()`); Windows line endings (`\r\n`, which GitHub keeps for text typed
@@ -545,6 +546,64 @@ A thin wrapper that calls `bin/ship.sh` with its own root (the games:
 section. The per-app checks and steps the old scripts made are
 now `app.json` values, so the apps cannot drift apart again.
 
+## ship-status: where every app's releases stand
+
+```bash
+~/.claude/toolkit/bin/ship-status.sh                       # the apps in the list file
+~/.claude/toolkit/bin/ship-status.sh <repo> [<repo>...]    # these repos
+~/.claude/toolkit/bin/ship-status.sh --offline [<repo>...] # git and the ship cache only, no network
+```
+
+For each app it prints one block: how it ships (`ship.sh` and its engine,
+or Xcode Cloud Release Flow when `app.json` has no `ship` section), the live
+version, any version in review or being prepared, the newest build with its
+state, App Store Connect's highest build, the newest `v<version>` tag and
+its commit, and the repo's build number (at `origin/main` as last fetched,
+or `HEAD`; nothing is fetched). Then a `FLAG:` line for each of:
+
+| FLAG | Means |
+| --- | --- |
+| `live version X has no tag vX` | The tag was never pushed (or has another shape) |
+| `build N is newer than any tag` | An upload was never tagged. The build a tag shipped is the repo's build number at the tag's commit, or the build App Store Connect lists with that commit (Xcode Cloud builds), whichever is higher; with no `v<version>` tag at all, any build is flagged |
+| `tag vX names a version App Store Connect does not list` | A wrong tag, or a ship between its upload and `--prepare`'s `create-version` |
+| `the repo's build number N is below App Store Connect's highest M` | The next release PR's bump must go above M (after an Xcode Cloud fallback build) |
+| `the repo's build number N is not above App Store Connect's highest N, and no tag shipped it` | An untagged upload used the repo's number; when a tag did ship it, a `note:` line says so instead (the state right after every ship, which the next release PR's bump ends) |
+| `unfinished ship: the upload marker ... is left` | An upload was never tagged: `--verify-only` from a worktree at the commit it names |
+| `kept --no-upload build <folder>` | A kept `.ipa`: upload it with `--upload-only`, or delete the folder |
+
+Apps without a `ship` section get only the checks that do not need the
+build number in the repo. Each block ends with a `CHECK:` line for the live
+version: its Notion Releases row should be `Published`. A shell script
+cannot read Notion, so this is a reminder: Claude checks the row in Notion
+(the session-start report, which reads Notion, lists the open Releases
+rows).
+
+It reads App Store Connect only with `asc.py versions` and `asc.py builds`
+(any other command is refused before it runs), tags with
+`git ls-remote --tags origin` (local tags with `--offline`, or when origin
+cannot be read), and the ship cache (`SHIP_HOME`, default
+`~/Library/Caches/app-toolkit/ship`). It writes nothing anywhere. An app
+that fails (no `app.json`, `asc.py` refused, not a git repo) gets an
+`ERROR:` line in its block and the others still print; `asc.py`'s message
+is scrubbed of the key's values, or withheld if the key cannot be loaded to
+scrub it. Exit 0 when nothing is flagged, 1 for any `FLAG` or `ERROR`, 2 for
+a usage error or no repos.
+
+**Which repos.** The toolkit is public, so the list is not in it: the
+arguments; else `SHIP_STATUS_REPOS` (paths separated by `:`); else the file
+`~/.config/app-toolkit/ship-status` (or `SHIP_STATUS_CONFIG`), one repo
+path per line, `#` comments, `~` expanded. For an app with no `ship`
+section, App Store Connect is asked about the `app` name in `app.json`; when
+that is not the app's exact App Store Connect name, put a tab and its
+bundle id after the path in the file.
+
+**Not in the session-start hook.** `bin/session-start.sh` runs at every
+session start in every project and must never wait on the network; this
+makes two App Store Connect reads per app (`builds` also asks Xcode Cloud
+for commits), and its time has never been measured live. So Claude runs it at
+the start of release work on an app (PROCESS.md, "Shipping a version") and
+when checking whether a version went live; `--offline` is the quick look.
+
 ## Self-test
 
 `tests/test_ship.sh` (run by `tests/selftest.sh`) runs the whole script on
@@ -599,3 +658,13 @@ with `/bin/bash`, so the smallest-config case (empty `requiredInProject`, no
 `editorPlugins` or `presetOptions`) proves the bash 3.2 expansions; on CI's
 bash 5 a copy of the toolkit whose backend exits 0 mid-build proves the
 early-exit check.
+
+`tests/test_ship_status.sh` (also run by `tests/selftest.sh`) runs
+`bin/ship-status.sh` against a fake `asc.py` that logs every call and temp
+repos with bare origins: a clean Xcode app and a clean Godot app flag
+nothing; each FLAG has a case that raises it; an Xcode Cloud app's tags
+are tied to builds by commit; `--offline` makes no `asc.py` call and still
+checks git and the ship cache; an app whose `asc.py` fails and a folder with
+no `app.json` print `ERROR` lines while the next app still prints; no
+credential value appears; every `asc.py` write is refused before it runs;
+and no repo or ship-cache file changes.
