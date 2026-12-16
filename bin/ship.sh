@@ -29,8 +29,8 @@
 # For the self-test (tests/test_ship.sh), every outside tool can be replaced:
 #   SHIP_ASC        the asc.py to run (default bin/asc.py)
 #   GODOT           the Godot binary (default godot)
-#   SHIP_HOME       where builds are made and kept
-#                   (default ~/Library/Caches/app-toolkit/ship)
+#   SHIP_HOME       where builds are made and kept, and where the upload
+#                   marker lives (default ~/Library/Caches/app-toolkit/ship)
 #   SHIP_LOCK_DIR   where the one ship lock lives (default ~/Library/Caches/app-toolkit)
 #   SHIP_VERIFY_INTERVAL, SHIP_VERIFY_TIMEOUT_SECONDS  polling, in seconds
 # and xcodebuild, xcrun and gh are found on PATH.
@@ -143,7 +143,7 @@ source "$BACKEND"
 # atomic; the lock holds the owner's pid, and a lock whose pid is gone was
 # left by a killed run and is taken over.
 LOCK="$LOCK_DIR/ship.lock"
-mkdir -p "$LOCK_DIR"
+mkdir -p "$LOCK_DIR" || die "could not make $LOCK_DIR"
 if ! mkdir "$LOCK" 2>/dev/null; then
   OWNER=$(cat "$LOCK/pid" 2>/dev/null || true)
   if { [ -n "$OWNER" ] && ! kill -0 "$OWNER" 2>/dev/null; } \
@@ -156,11 +156,11 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   fi
 fi
 LOCKED=yes
-echo $$ >"$LOCK/pid"
-echo "$SHIP_APP $REPO" >"$LOCK/app"
+echo $$ >"$LOCK/pid" || die "could not write $LOCK/pid"
+echo "$SHIP_APP $REPO" >"$LOCK/app" || die "could not write $LOCK/app"
 
-mkdir -p "$SHIP_HOME"
-SHIP_HOME=$(cd "$SHIP_HOME" && pwd)
+mkdir -p "$SHIP_HOME" || die "could not make $SHIP_HOME"
+SHIP_HOME=$(cd "$SHIP_HOME" && pwd) || die "could not open $SHIP_HOME"
 if git -C "$SHIP_HOME" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   usage_die "SHIP_HOME $SHIP_HOME is inside a git checkout; builds go outside every repo"
 fi
@@ -169,15 +169,25 @@ fi
 for old in "$SHIP_HOME"/run-*; do
   [ -e "$old" ] || continue
   echo "ship: deleting $old, left by a ship that was killed"
-  rm -rf -- "$old"
+  rm -rf -- "$old" || die "could not delete $old"
 done
-WORK=$(mktemp -d "$SHIP_HOME/run-$SHIP_APP.XXXXXX")
+WORK=$(mktemp -d "$SHIP_HOME/run-$SHIP_APP.XXXXXX") || die "could not make a scratch folder in $SHIP_HOME"
+# The upload marker: written just before the upload tool runs, deleted once
+# the tag is pushed. It records app, bundle id, version, build, commit, and
+# the .ipa's sha256, so --verify-only can only tag the commit that went up.
+# It is a file, not a run-* or kept folder, so neither sweep touches it; the
+# next upload of this app replaces it.
+MARKER="$SHIP_HOME/upload-$SHIP_APP.json"
 
 # --- preflight --------------------------------------------------------------------
 stage preflight "$SHIP_APP, $MODE"
 g() { git -C "$REPO" --no-optional-locks "$@"; }
-[ -z "$(g status --porcelain)" ] || die "the tree at $REPO has uncommitted or untracked changes"
-SHA=$(g rev-parse HEAD)
+STATUS=$(g status --porcelain) || die "could not read git status in $REPO"
+[ -z "$STATUS" ] || die "the tree at $REPO has uncommitted or untracked changes"
+SHA=$(g rev-parse HEAD) || die "could not read HEAD in $REPO"
+# The command that finishes a run whose build reached App Store Connect, and
+# the commit it must be run at (the upload marker holds it).
+VERIFY_HINT="run next, with HEAD still at $SHA: $VERIFY_CMD"
 g fetch -q origin main 2>/dev/null || die "could not fetch origin/main"
 g merge-base --is-ancestor "$SHA" origin/main || die "HEAD ${SHA:0:7} is not on origin/main"
 RC_OUT=$("$TOOLKIT/bin/release-build-check.sh" "$REPO" "$SHA" 2>&1) \
@@ -186,7 +196,8 @@ SRC_VARS=$(backend_source "$REPO"); eval "$SRC_VARS"
 [ "$SRC_VERSION" ] && [ "$SRC_BUILD" ] || die "version or build missing"
 backend_preflight
 if [ -d "$REPO/changelog.d" ]; then
-  LEFT=$(cd "$REPO/changelog.d" && find . -type f ! -name README.md ! -name .gitkeep | sed 's#^\./##' | sort | tr '\n' ' ')
+  LEFT=$(cd "$REPO/changelog.d" && find . -type f ! -name README.md ! -name .gitkeep | sed 's#^\./##' | sort | tr '\n' ' ') \
+    || die "could not list changelog.d"
   [ -z "$LEFT" ] || die "changelog.d still has entries not moved into CHANGELOG.md: $LEFT"
 fi
 if [ "$MODE" = upload-only ]; then
@@ -195,6 +206,17 @@ if [ "$MODE" = upload-only ]; then
   [ "$KEPT_VERSION" = "$SRC_VERSION" ] && [ "$KEPT_BUILD" = "$SRC_BUILD" ] \
     || die "the kept .ipa is $KEPT_VERSION ($KEPT_BUILD), the source says $SRC_VERSION ($SRC_BUILD)"
   [ "$KEPT_BUNDLEID" = "$SHIP_BUNDLE_ID" ] || die "the kept .ipa is for $KEPT_BUNDLEID, not $SHIP_BUNDLE_ID"
+fi
+if [ "$MODE" = verify-only ]; then
+  # Only the commit an earlier run started uploading may be verified and
+  # tagged: App Store Connect lists build numbers, not commits.
+  MARKER_VARS=$(shippy_out marker-read "$MARKER"); eval "$MARKER_VARS"
+  [ "$MARKER_APP" = "$SHIP_APP" ] && [ "$MARKER_BUNDLEID" = "$SHIP_BUNDLE_ID" ] \
+    || die "the upload marker is for $MARKER_APP ($MARKER_BUNDLEID), not $SHIP_APP ($SHIP_BUNDLE_ID)"
+  [ "$MARKER_VERSION" = "$SRC_VERSION" ] && [ "$MARKER_BUILD" = "$SRC_BUILD" ] \
+    || die "the last upload started was $MARKER_VERSION ($MARKER_BUILD), the source says $SRC_VERSION ($SRC_BUILD)"
+  [ "$MARKER_COMMIT" = "$SHA" ] \
+    || die "the last upload started was of commit ${MARKER_COMMIT:0:7}, but HEAD is ${SHA:0:7}; --verify-only only finishes that commit"
 fi
 if [ "$MODE" != no-upload ]; then
   shippy_out creds-check >/dev/null
@@ -211,7 +233,7 @@ if [ -n "$HIGHEST" ]; then
     [ -n "$d" ] || continue
     [ "$MODE" = upload-only ] && [ "$d" = "$KEPT" ] && continue
     echo "ship: deleting the kept build $d (not above $HIGHEST, App Store Connect's highest)"
-    rm -rf -- "$d"
+    rm -rf -- "$d" || die "could not delete $d"
   done <<<"$STALE"
 fi
 if [ "$MODE" = verify-only ]; then
@@ -245,9 +267,10 @@ else
   # Tests may touch tracked files (an import rewriting a resource); the build
   # is made from the commit as it is.
   # Files the tests wrote (ignored ones too) would otherwise be exported.
-  git -C "$SRC" checkout -q -f --detach "$SHA"
-  git -C "$SRC" clean -q -ffdx
-  [ -z "$(git -C "$SRC" status --porcelain --ignored)" ] || die "the build copy does not match ${SHA:0:7} after the tests"
+  git -C "$SRC" checkout -q -f --detach "$SHA" || die "could not reset the build copy to ${SHA:0:7} after the tests"
+  git -C "$SRC" clean -q -ffdx || die "could not delete the files the tests wrote in the build copy"
+  STATUS=$(git -C "$SRC" status --porcelain --ignored) || die "could not read git status in the build copy"
+  [ -z "$STATUS" ] || die "the build copy does not match ${SHA:0:7} after the tests"
   passed
 
   stage build "$SHIP_ENGINE"
@@ -256,7 +279,7 @@ else
 
   stage export "app-store-connect .ipa"
   OPTIONS="$WORK/ExportOptions.plist"
-  cat >"$OPTIONS" <<PLIST
+  cat >"$OPTIONS" <<PLIST || die "could not write $OPTIONS"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -288,22 +311,25 @@ PLIST
   IPA_NAME="$SHIP_APP.ipa"
   if [ "$MODE" = no-upload ]; then
     IPA_DIR="$SHIP_HOME/$SHIP_APP-$SRC_VERSION-$SRC_BUILD"
-    if [ -e "$IPA_DIR" ]; then echo "ship: replacing the earlier kept build in $IPA_DIR"; rm -rf -- "$IPA_DIR"; fi
+    if [ -e "$IPA_DIR" ]; then
+      echo "ship: replacing the earlier kept build in $IPA_DIR"
+      rm -rf -- "$IPA_DIR" || die "could not delete the earlier kept build in $IPA_DIR"
+    fi
   else
     IPA_DIR="$WORK/ipa"
   fi
-  mkdir -p "$IPA_DIR"
-  mv "${IPAS[0]}" "$IPA_DIR/$IPA_NAME"
+  mkdir -p "$IPA_DIR" || die "could not make $IPA_DIR"
+  mv "${IPAS[0]}" "$IPA_DIR/$IPA_NAME" || die "could not move the .ipa to $IPA_DIR"
   shippy_out manifest-write "$IPA_DIR" "app=$SHIP_APP" "bundleId=$SHIP_BUNDLE_ID" "commit=$SHA" \
     "version=$SRC_VERSION" "build=$SRC_BUILD" "ipa=$IPA_NAME" >/dev/null
   # The archive, DerivedData and the exported project are not needed past here.
-  rm -rf -- "$SRC" "$WORK/xcode" "$WORK/DerivedData" "$WORK/export" "${ARCHIVE:?}"
+  rm -rf -- "$SRC" "$WORK/xcode" "$WORK/DerivedData" "$WORK/export" "${ARCHIVE:?}" || die "could not delete the archive and build copy"
   passed "$IPA_DIR/$IPA_NAME"
 fi
 
 size_mb() { awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1000000 }'; }
 if [ "$MODE" != verify-only ]; then
-  SIZE=$(wc -c <"$IPA_DIR/$IPA_NAME" | tr -d ' ')
+  SIZE=$(wc -c <"$IPA_DIR/$IPA_NAME" | tr -d ' ') || die "could not read the size of $IPA_DIR/$IPA_NAME"
 fi
 
 if [ "$MODE" = no-upload ]; then
@@ -324,8 +350,12 @@ else
   # The bytes about to go are the bytes that were built: sha256 against the manifest.
   KEPT_VARS=$(shippy_out manifest-read "$IPA_DIR"); eval "$KEPT_VARS"
   [ "$KEPT_COMMIT" = "$SHA" ] && [ "$KEPT_BUILD" = "$SRC_BUILD" ] || die "the .ipa's manifest does not match this commit and build"
+  # Before anything goes up, record what is going up: --verify-only needs it.
+  # It replaces the marker of any earlier upload of this app.
+  shippy_out marker-write "$MARKER" "app=$SHIP_APP" "bundleId=$SHIP_BUNDLE_ID" "version=$SRC_VERSION" \
+    "build=$SRC_BUILD" "commit=$SHA" "sha256=$KEPT_SHA256" >/dev/null
   "${SHIPPY[@]}" upload "$IPA_DIR/$IPA_NAME" \
-    || die "the upload failed (altool's output above). If App Store Connect lists build $SRC_BUILD anyway, run next: $VERIFY_CMD"
+    || die "the upload failed (altool's output above). If App Store Connect lists build $SRC_BUILD anyway, $VERIFY_HINT"
   passed "sha256 ${KEPT_SHA256:0:12}"
 fi
 
@@ -343,8 +373,8 @@ while :; do
   [ "$LAST" = VALID ] && break
   case "$LAST" in FAILED | INVALID) die "App Store Connect processed build $SRC_BUILD as $LAST (Apple's email says why)" ;; esac
   [ $((SECONDS - START)) -lt "$TIMEOUT" ] \
-    || die "build $SRC_BUILD not VALID after $((SECONDS - START)) s; last state seen: $LAST. It was uploaded: do not ship it again; run next: $VERIFY_CMD"
-  sleep "$VERIFY_INTERVAL"
+    || die "build $SRC_BUILD not VALID after $((SECONDS - START)) s; last state seen: $LAST. It was uploaded: do not ship it again; $VERIFY_HINT"
+  sleep "$VERIFY_INTERVAL" || die "sleep $VERIFY_INTERVAL failed"
 done
 passed "build $SRC_BUILD is VALID"
 
@@ -368,6 +398,8 @@ else
   NOTE="moved from ${OLD:0:7}"
 fi
 g fetch -q origin "+refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null || echo "ship: note: the local copy of $TAG was not updated (git fetch --tags fixes it)"
+# The tag is out: this upload has nothing left for --verify-only to finish.
+rm -f -- "$MARKER" || die "$TAG is pushed, but the upload marker $MARKER could not be deleted"
 passed "$NOTE"
 
 # --- report --------------------------------------------------------------------------------------
@@ -377,13 +409,9 @@ else
   echo "ship: report: $SHIP_APP $SRC_VERSION ($SRC_BUILD), commit ${SHA:0:7}, .ipa $(size_mb "$SIZE"), uploaded and VALID, tagged $TAG"
 fi
 if [ "$MODE" = upload-only ]; then
-  rm -rf -- "$KEPT"
+  rm -rf -- "$KEPT" || die "could not delete the kept build in $KEPT"
   echo "ship: report: deleted the kept build in $KEPT"
 fi
-# A kept build of this version and build has nothing left to do.
-KEPT_SAME="$SHIP_HOME/$SHIP_APP-$SRC_VERSION-$SRC_BUILD"
-if [ "$MODE" = verify-only ] && [ -e "$KEPT_SAME" ]; then
-  rm -rf -- "$KEPT_SAME"
-  echo "ship: report: deleted the kept build in $KEPT_SAME"
-fi
+# (A --verify-only run has no kept folder of its build left by now: App Store
+# Connect lists that build, so the startup sweep deleted it.)
 DONE=yes

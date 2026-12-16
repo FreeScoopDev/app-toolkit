@@ -424,6 +424,38 @@ def cmd_manifest_read(folder):
     print("\n".join(f"KEPT_{k.upper()}={q(data[k])}" for k in MANIFEST_KEYS))
 
 
+# --- the upload marker ---------------------------------------------------------
+# Written just before an upload starts, so --verify-only can tell which commit
+# went up: without it, --verify-only would tag any commit whose version and
+# build App Store Connect happens to list. One per app; no credentials.
+
+MARKER_KEYS = ("app", "bundleId", "version", "build", "commit", "sha256")
+
+
+def cmd_marker_write(path, pairs):
+    data = dict(p.split("=", 1) for p in pairs)
+    missing = [k for k in MARKER_KEYS if not data.get(k)]
+    extra = sorted(set(data) - set(MARKER_KEYS))
+    if missing or extra:
+        raise Fail(f"upload marker: missing {', '.join(missing) or 'nothing'}, unknown {', '.join(extra) or 'nothing'}", 1)
+    tmp = Path(path).with_name(Path(path).name + ".tmp")
+    tmp.write_text(json.dumps({k: data[k] for k in MARKER_KEYS}, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def cmd_marker_read(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        raise Fail(f"no upload marker {path}: no upload of this app was started since its last tag, "
+                   "so there is nothing for --verify-only to finish", 1)
+    except (OSError, ValueError) as e:
+        raise Fail(f"the upload marker {path} cannot be read ({e})", 1)
+    if not isinstance(data, dict) or any(not isinstance(data.get(k), str) or not data.get(k) for k in MARKER_KEYS):
+        raise Fail(f"the upload marker {path} is incomplete", 1)
+    print("\n".join(f"MARKER_{k.upper()}={q(data[k])}" for k in MARKER_KEYS))
+
+
 # --- App Store Connect builds (asc.py builds output) --------------------------
 
 def asc_rows(text):
@@ -548,6 +580,7 @@ def main(argv):
         "png-alpha": (1, lambda: cmd_png_alpha(*args)),
         "ipa-info": (1, lambda: cmd_ipa_info(*args)),
         "manifest-read": (1, lambda: cmd_manifest_read(*args)),
+        "marker-read": (1, lambda: cmd_marker_read(*args)),
         "asc-highest": (0, cmd_asc_highest),
         "asc-state": (1, lambda: cmd_asc_state(*args)),
         "asc-listed": (1, lambda: cmd_asc_listed(*args)),
@@ -572,6 +605,10 @@ def main(argv):
         return cmd_godot_patch(args[0], args[1], plugins, options) or 0
     if cmd == "manifest-write":
         return cmd_manifest_write(args[0], args[1:]) or 0
+    if cmd == "marker-write":
+        if not args:
+            raise Fail("usage: ship.py marker-write <path> key=value...")
+        return cmd_marker_write(args[0], args[1:]) or 0
     if cmd not in table:
         raise Fail(f"unknown command {cmd}")
     n, fn = table[cmd]

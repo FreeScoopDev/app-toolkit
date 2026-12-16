@@ -539,6 +539,10 @@ if [[ $CODE -eq 0 && $(uploads) -eq 1 && "$(cat "$FAKE_UPLOADS")" == "$KEPT_SHA"
   ok "ship --upload-only uploads the identical .ipa and never rebuilds"
 else bad "ship --upload-only (exit $CODE, uploads $(uploads), godot $G1 -> $(calls godot), xcodebuild $X1 -> $(calls xcodebuild)): $(tail -n 5 <<<"$OUT")"; fi
 [[ ! -e "$KEPT" ]] && ok "ship --upload-only deletes the kept build after it ships" || bad "ship --upload-only left $KEPT"
+MK="$T/shiphome/upload-ShipTest.json"
+[[ ! -e "$MK" ]] && ok "ship --upload-only deletes the upload marker once the tag is pushed" || bad "ship --upload-only left the marker: $(cat "$MK" 2>/dev/null)"
+# marker <version> <build> <commit> [app]: an upload marker as the upload stage writes it.
+marker() { python3 "$K/lib/ship.py" marker-write "$MK" "app=${4:-ShipTest}" bundleId=com.example.shiptest "version=$1" "build=$2" "commit=$3" sha256=0123abcd; }
 SHIPPED=$(git -C "$A" rev-parse HEAD)
 [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0 2>/dev/null)" == "$SHIPPED" ]] && ok "ship pushes a v<version> tag on the shipped commit" \
   || bad "ship tag: $(git -C "$T/origin.git" show-ref --tags)"
@@ -559,7 +563,7 @@ if [[ $CODE -eq 0 && "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "
   ok "ship: a re-ship of the same version moves its tag to the new commit"
 else bad "ship: re-ship (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
 [[ $(uploads) -eq 2 ]] && ok "ship: a full run builds and uploads once" || bad "ship: full run uploads $(uploads)"
-[[ -z "$(ls -A "$T/shiphome")" && ! -e "$T/lock/ship.lock" ]] && ok "ship: a full run leaves no scratch build and no lock" || bad "ship: left $(ls -A "$T/shiphome" "$T/lock")"
+[[ -z "$(ls -A "$T/shiphome")" && ! -e "$T/lock/ship.lock" ]] && ok "ship: a full run leaves no scratch build, no upload marker, and no lock" || bad "ship: left $(ls -A "$T/shiphome" "$T/lock")"
 # v0.9 existed before that run, which reached the tag stage and moved v1.2.0.
 [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v0.9)" == "$REL" && "$(git -C "$T/origin.git" tag | sort | tr '\n' ' ')" == "v0.9 v1.2.0 " ]] \
   && ok "ship: other tags are never moved" || bad "ship: other tags changed: $(git -C "$T/origin.git" show-ref --tags)"
@@ -568,32 +572,45 @@ ship "$A"   # build 8 is now in App Store Connect
 
 # --- upload and verify failures ----------------------------------------------------------------------------------------------
 change_release export_presets.cfg 's/^application\/version="8"/application\/version="9"/' "build 9"
+B9=$(git -C "$A" rev-parse HEAD)
 ship "$A" --no-upload; KEPT="$T/shiphome/ShipTest-1.2.0-9"
 code0=$CODE; OUT0=$OUT
+K9_SHA=$(python3 "$K/lib/ship.py" sha256 "$KEPT/ShipTest.ipa")
+marker 1.2.0 8 "$NEW"   # an earlier upload's marker: the next upload replaces it
 FAKE_ALTOOL_EXIT=1 ship "$A" --upload-only "$KEPT"
 if [[ $code0 -eq 0 && $CODE -eq 1 ]] && grep -q '^ship: FAILED at upload: the upload failed' <<<"$(tail -n 1 <<<"$OUT")" \
-   && grep -q -F "If App Store Connect lists build 9 anyway, run next: $K/bin/ship.sh $A --verify-only" <<<"$(tail -n 1 <<<"$OUT")" \
+   && grep -q -F "If App Store Connect lists build 9 anyway, run next, with HEAD still at $B9: $K/bin/ship.sh $A --verify-only" <<<"$(tail -n 1 <<<"$OUT")" \
    && [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$NEW" && -f "$KEPT/ShipTest.ipa" ]]; then
   ok "ship: a failed upload stops before verify and tag, and keeps the --no-upload build for a retry"
 else bad "ship: failed upload (exit $code0/$CODE): $(tail -n 3 <<<"$OUT0$OUT")"; fi
+python3 - "$MK" "$B9" "$K9_SHA" <<'PY2' && ok "ship: the upload marker is written before the upload tool runs, replacing another build's, with no credential" \
+  || bad "ship: upload marker after a failed upload: $(cat "$MK" 2>/dev/null)"
+import json, sys
+m = json.load(open(sys.argv[1]))
+assert m == {"app": "ShipTest", "bundleId": "com.example.shiptest", "version": "1.2.0", "build": "9",
+             "commit": sys.argv[2], "sha256": sys.argv[3]}, m
+PY2
+B=$(uploads)
 FAKE_PROCESSED_STATE=PROCESSING ship "$A" --upload-only "$KEPT"
 if [[ $CODE -eq 1 ]] && grep -q '^ship: FAILED at verify: build 9 not VALID after [0-9]* s; last state seen: PROCESSING' <<<"$(tail -n 1 <<<"$OUT")" \
-   && grep -q -F "run next: $K/bin/ship.sh $A --verify-only" <<<"$(tail -n 1 <<<"$OUT")" \
-   && [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$NEW" ]]; then ok "ship: verify times out with the last state it saw, and does not tag"
-else bad "ship: verify timeout (exit $CODE): $(tail -n 3 <<<"$OUT")"; fi
+   && grep -q -F "run next, with HEAD still at $B9: $K/bin/ship.sh $A --verify-only" <<<"$(tail -n 1 <<<"$OUT")" \
+   && [[ $(uploads) -eq $((B + 1)) && "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$NEW" ]]; then
+  ok "ship: an --upload-only retry after a failed upload uploads; verify times out with the last state it saw, and does not tag"
+else bad "ship: retry and verify timeout (exit $CODE, uploads $B -> $(uploads)): $(tail -n 3 <<<"$OUT")"; fi
 # --verify-only finishes that run once App Store Connect shows the build VALID.
-B9=$(git -C "$A" rev-parse HEAD)
 FAKE_PROCESSED_STATE=PROCESSING fails_before_upload "--verify-only still times out while the build is processing" verify "build 9 not VALID" --verify-only
 [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$NEW" ]] || bad "--verify-only tagged a build that was not VALID"
+grep -q "\"commit\": \"$B9\"" "$MK" 2>/dev/null && ok "ship: the upload marker survives a failed run and both startup sweeps" || bad "ship: the marker is gone after a failed --verify-only"
 sed -i.bak 's/^9 PROCESSING$/9 VALID/' "$FAKE_ASC_BUILDS"; rm -f "$FAKE_ASC_BUILDS.bak"
 mkdir -p "$KEPT"; cp "$T/ship.json.orig" "$KEPT/ship.json"   # a kept build of 1.2.0 (9) still lying around
 sed -i.bak 's/"build": "7"/"build": "9"/' "$KEPT/ship.json"; rm -f "$KEPT/ship.json.bak"
 B=$(uploads); G0=$(calls godot); X0=$(calls xcodebuild); TS0=$(calls tests)
 ship "$A" --verify-only
 if [[ $CODE -eq 0 && $(uploads) -eq $B && $(calls godot) -eq $G0 && $(calls xcodebuild) -eq $X0 && $(calls tests) -eq $TS0 ]] \
-   && [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$B9" && ! -e "$KEPT" ]] \
+   && [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$B9" && ! -e "$KEPT" && ! -e "$MK" ]] \
+   && grep -q "^ship: deleting the kept build $KEPT (not above 9, App Store Connect's highest)" <<<"$OUT" \
    && grep -q "^ship: report: ShipTest 1.2.0 (9), commit ${B9:0:7}, uploaded earlier, VALID, tagged v1.2.0 (--verify-only)" <<<"$OUT"; then
-  ok "ship --verify-only verifies, tags, and reports a build already uploaded, with no tests, build, or upload, and deletes its kept folder"
+  ok "ship --verify-only verifies, tags, and reports the commit uploaded, with no tests, build, or upload; its kept folder goes at startup, the marker after the tag"
 else bad "ship --verify-only (exit $CODE, uploads $B -> $(uploads)): $(tail -n 5 <<<"$OUT"); kept: $(ls -A "$T/shiphome")"; fi
 for s in tests build export upload; do
   grep -q "^ship: $s: skipped (--verify-only" <<<"$OUT" || bad "ship --verify-only: $s not skipped"
@@ -601,7 +618,25 @@ done
 for s in preflight verify tag; do
   grep -q "^ship: $s: passed" <<<"$OUT" || bad "ship --verify-only: no pass line for $s"
 done
+# Nothing but the upload marker ties HEAD to what went up. A later release
+# commit that leaves version and build alone must not take the tag.
+echo "notes" >"$A/notes.txt"; release "Release 1.2.0 notes, build unchanged"
+fails_before_upload "--verify-only with no upload marker refuses a later commit of a build already tagged" preflight "no upload marker" --verify-only
+[[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$B9" ]] && ok "ship: that refusal leaves v1.2.0 where it was" || bad "ship: --verify-only moved v1.2.0 with no marker"
+marker 1.2.0 9 "$B9"   # as if build 9's tag had never been pushed
+fails_before_upload "--verify-only refuses a commit other than the one uploaded" preflight "the last upload started was of commit ${B9:0:7}, but HEAD is" --verify-only
+[[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$B9" && -f "$MK" ]] && ok "ship: that refusal leaves v1.2.0 and the marker alone" || bad "ship: --verify-only of another commit moved v1.2.0 or the marker"
+marker 1.2.0 9 "$(git -C "$A" rev-parse HEAD)" Other
+fails_before_upload "--verify-only refuses another app's upload marker" preflight "the upload marker is for Other" --verify-only
+marker 1.2.0 9 "$B9"
+change_release project.godot 's/^config\/version="1.2.0"/config\/version="1.3.0"/' "Release 1.3.0, build not bumped"
+fails_before_upload "--verify-only refuses a new version whose build was not bumped" preflight "the last upload started was 1.2.0 (9), the source says 1.3.0 (9)" --verify-only
+rm -f "$MK"
+fails_before_upload "--verify-only refuses a new version whose build was not bumped, with no marker" preflight "no upload marker" --verify-only
+[[ -z "$(git -C "$T/origin.git" tag -l v1.3.0)" ]] && ok "ship: the unbumped 1.3.0 gets no tag" || bad "ship: v1.3.0 was pushed"
+change_release project.godot 's/^config\/version="1.3.0"/config\/version="1.2.0"/' "restore 1.2.0"
 change_release export_presets.cfg 's/^application\/version="9"/application\/version="12"/' "build 12"
+marker 1.2.0 12 "$(git -C "$A" rev-parse HEAD)"   # past the marker check, to reach App Store Connect's
 fails_before_upload "--verify-only refuses a build App Store Connect does not list" preflight "App Store Connect does not list build 12" --verify-only
 echo "12 VALID" >>"$FAKE_ASC_BUILDS"; echo "12 VALID" >>"$FAKE_ASC_BUILDS"
 fails_before_upload "--verify-only refuses a build listed more than once" preflight "lists build 12 2 times" --verify-only
