@@ -526,6 +526,23 @@ def credentials():
         raise Fail(str(e), 1)
 
 
+def signing_credentials():
+    """The key the export signs in with. Cloud-managed distribution signing
+    needs an Admin key, so a second key may be kept for it alone in
+    ASC_SIGNING_CONFIG (default ~/.config/asc/signing.json, same shape as
+    config.json). Without that file the everyday key is used."""
+    path = os.path.expanduser(os.environ.get("ASC_SIGNING_CONFIG") or "~/.config/asc/signing.json")
+    if not os.path.isfile(path):
+        return credentials()
+    spec = importlib.util.spec_from_file_location("asc", TOOLKIT / "bin" / "asc.py")
+    asc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(asc)
+    try:
+        return asc.load_credentials({"ASC_CONFIG": path})
+    except asc.Fail as e:
+        raise Fail(str(e), 1)
+
+
 def secrets_of(creds):
     values = [creds["key_id"], creds["issuer_id"], creds["key_path"], os.path.basename(creds["key_path"])]
     try:
@@ -574,7 +591,7 @@ def cmd_export(archive, options, out):
             "-exportOptionsPlist", options, "-exportPath", out, "-allowProvisioningUpdates"]
     secrets = []
     try:
-        creds = credentials()
+        creds = signing_credentials()
     except Fail:
         creds = None
         print("    export: no App Store Connect key configured; using the Xcode account")
