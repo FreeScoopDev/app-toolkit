@@ -1735,6 +1735,8 @@ printf 'build/\n*.xcuserstate\n' >"$A/.gitignore"
 cat >"$A/scripts/test.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "tests $* in $(pwd)" >>"$FAKE_LOG"
+# The preflight commands ran in this copy first; it must be the commit again.
+if [ -e qa-report.txt ] || [ -n "$(git status --porcelain)" ]; then echo "tests: the copy is not the commit" >&2; exit 3; fi
 echo "// touched by the tests" >>XShip/App.swift
 echo "written by the tests" >untracked-from-tests.txt
 mkdir -p build && echo cache >build/built-by-tests
@@ -1746,6 +1748,7 @@ cat >"$A/scripts/qa.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "qa $* in $(pwd)" >>"$FAKE_LOG"
 echo "written by the pre-pass" >qa-report.txt
+echo "// touched by the pre-pass" >>XShip/App.swift
 exit "${FAKE_QA_EXIT:-0}"
 EOF
 cat >"$A/scripts/schema.sh" <<'EOF'
