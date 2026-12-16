@@ -21,12 +21,14 @@
 #                                           stage: create the App Store
 #                                           version, set What's New from the
 #                                           release PR's Ship Card, attach
-#                                           the build. Never submits.
+#                                           the build, set TestFlight's What
+#                                           to Test. Never submits.
 #   ship.sh <repo> --prepare-only [--step S]  only the prepare stage, for a
 #                                           build already uploaded, VALID,
 #                                           and tagged on HEAD; --step runs
 #                                           one write: create-version,
-#                                           whats-new, or attach-build
+#                                           whats-new, attach-build, or
+#                                           what-to-test
 #
 # Stages, in order: preflight, tests, build, export, upload, verify, tag,
 # prepare (only with --prepare or --prepare-only), report. Each prints one
@@ -59,7 +61,7 @@ SHIP_HOME=${SHIP_HOME:-"$HOME/Library/Caches/app-toolkit/ship"}
 LOCK_DIR=${SHIP_LOCK_DIR:-"$HOME/Library/Caches/app-toolkit"}
 VERIFY_INTERVAL=${SHIP_VERIFY_INTERVAL:-60}
 
-usage() { echo "usage: ship.sh <repo> [--prepare | --no-upload | --upload-only <kept folder> | --verify-only | --rehearse | --prepare-only [--step create-version|whats-new|attach-build]]" >&2; exit 2; }
+usage() { echo "usage: ship.sh <repo> [--prepare | --no-upload | --upload-only <kept folder> | --verify-only | --rehearse | --prepare-only [--step create-version|whats-new|attach-build|what-to-test]]" >&2; exit 2; }
 
 # --- output ------------------------------------------------------------------
 STAGE=""
@@ -103,14 +105,23 @@ shippy_out() {
 # Runs after the tag (or alone with --prepare-only). Each write goes through
 # asc.py with the everyday key (~/.config/asc/config.json, never
 # signing.json) and --yes, one at a time, in this order: create-version,
-# whats-new, attach-build. Each is safe to repeat: a version that exists, text
-# that already matches, and a build already attached are "already set". It
-# never submits for review: that is Joe's click, and nothing here calls
-# asc.py submit. (What to Test is not set: Apple's documentation gives no
-# length limit for it, so it is printed for Joe to paste; docs/ship.md.)
+# whats-new, attach-build, what-to-test. Each is safe to repeat: a version
+# that exists, text that already matches, and a build already attached are
+# "already set". It never submits for review: that is Joe's click, and
+# nothing here calls asc.py submit.
 PREPARE_DONE=""
 # prepare_die <step> <reason>: the upload, verify, and tag already happened.
+# What to Test is the last write and the only TestFlight one: when it fails,
+# the line says the App Store writes before it succeeded, it names its own
+# retry, and the text is printed first so Joe can paste it by hand instead.
 prepare_die() {
+  if [ "$1" = what-to-test ]; then
+    echo "ship: prepare: what-to-test: not set. To paste it by hand instead: TestFlight -> build $SRC_BUILD -> Test Details -> What to Test:"
+    show_text "$CARD/what-to-test.txt"
+    local before=""
+    [ -z "$STEP" ] && before="the three App Store writes (create-version, whats-new, attach-build) succeeded; "
+    die "uploaded, verified, and tagged; ${before}prepare failed at what-to-test: $2; run next: $WTT_CMD"
+  fi
   die "uploaded, verified, and tagged; prepare failed at $1: $2; run next: $PREPARE_CMD"
 }
 # asc_write <step> <asc.py args...>: one asc.py call; its output goes to
@@ -133,7 +144,7 @@ LOCALE_ARGS=()
 prepare_stage() {
   stage prepare "App Store Connect, ${STEP:-every write}; never submits"
   [ -n "$SHIP_LOCALE" ] && LOCALE_ARGS=(--locale "$SHIP_LOCALE")
-  local steps="create-version whats-new attach-build"
+  local steps="create-version whats-new attach-build what-to-test"
   [ -n "$STEP" ] && steps=$STEP
   local step
   for step in $steps; do
@@ -168,9 +179,18 @@ prepare_stage() {
           echo "ship: prepare: attach-build: already set (build $SRC_BUILD)"
         else echo "ship: prepare: attach-build: attached build $SRC_BUILD"; fi
         PREPARE_DONE="$PREPARE_DONE build $SRC_BUILD attached;" ;;
+      what-to-test)
+        echo "ship: prepare: What to Test, from release PR #$CARD_PR, exactly as it will be set:"
+        show_text "$CARD/what-to-test.txt"
+        asc_write what-to-test set-what-to-test "$SHIP_BUNDLE_ID" --build "$SRC_BUILD" --version "$SRC_VERSION" \
+          --file "$CARD/what-to-test.txt" ${LOCALE_ARGS[@]+"${LOCALE_ARGS[@]}"} --yes
+        if grep -q 'already matches' "$WORK/asc-what-to-test.log"; then
+          echo "ship: prepare: what-to-test: already set"
+        else echo "ship: prepare: what-to-test: set"; fi
+        PREPARE_DONE="$PREPARE_DONE TestFlight What to Test set for build $SRC_BUILD from release PR #$CARD_PR;" ;;
     esac
   done
-  passed "${STEP:-create-version, whats-new, attach-build}"
+  passed "${STEP:-create-version, whats-new, attach-build, what-to-test}"
 }
 # The block for Joe: what is filled in, what is his, and where.
 prepare_report() {
@@ -181,11 +201,8 @@ prepare_report() {
   if [ -n "$STEP" ]; then
     echo "ship: report:   only --step $STEP ran; the other writes are still to run (--prepare-only, or one --step at a time)"
   fi
-  echo "ship: report:   left for Joe: TestFlight -> build $SRC_BUILD -> Test Details -> What to Test: paste the Ship Card's text below (not set by this tool);"
-  echo "ship: report:   then review the version page, Add for Review, and Submit. Nothing was submitted."
+  echo "ship: report:   left for Joe: review the version page, Add for Review, and Submit. Nothing was submitted."
   echo "ship: report:   $link"
-  echo "ship: report: What to Test, from release PR #$CARD_PR:"
-  show_text "$CARD/what-to-test.txt"
 }
 
 # --- cleanup ---------------------------------------------------------------------
@@ -229,7 +246,7 @@ while [ $# -gt 0 ]; do
     --prepare) [ "$PREPARE" = no ] || usage; PREPARE=yes; shift ;;
     --prepare-only) [ "$MODE" = full ] || usage; MODE=prepare-only; shift ;;
     --step) [ -z "$STEP" ] && [ $# -ge 2 ] || usage
-      case "$2" in create-version | whats-new | attach-build) STEP=$2 ;; *) usage ;; esac
+      case "$2" in create-version | whats-new | attach-build | what-to-test) STEP=$2 ;; *) usage ;; esac
       shift 2 ;;
     *) usage ;;
   esac
@@ -248,6 +265,8 @@ fi
 VERIFY_CMD=$(printf '%q ' "$TOOLKIT/bin/ship.sh" "$REPO" --verify-only); VERIFY_CMD=${VERIFY_CMD% }
 # The command that runs the prepare stage again (it is safe to re-run).
 PREPARE_CMD=$(printf '%q ' "$TOOLKIT/bin/ship.sh" "$REPO" --prepare-only ${STEP:+--step "$STEP"}); PREPARE_CMD=${PREPARE_CMD% }
+# What to Test's retry is always that one step: the writes before it are done.
+WTT_CMD=$(printf '%q ' "$TOOLKIT/bin/ship.sh" "$REPO" --prepare-only --step what-to-test); WTT_CMD=${WTT_CMD% }
 
 CONFIG_ERR=$(mktemp "${TMPDIR:-/tmp}/ship-config.XXXXXX")
 if ! CONFIG=$("${SHIPPY[@]}" config "$REPO" 2>"$CONFIG_ERR"); then

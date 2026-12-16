@@ -574,6 +574,113 @@ def cmd_attach_build(api, args):
         api.say(f"Build {args.build} attached to {args.version}.")
 
 
+# --- TestFlight What to Test -----------------------------------------------
+# Apple's resource is betaBuildLocalizations: attributes locale and whatsNew
+# (the What to Test text), read with GET /v1/builds/{id}/betaBuildLocalizations,
+# made with POST /v1/betaBuildLocalizations (locale, whatsNew, relationship
+# build), changed with PATCH /v1/betaBuildLocalizations/{id} (whatsNew).
+# Apple's documentation states no length limit for whatsNew, so none is
+# checked here: if Apple refuses the text, its own error is the message and
+# nothing else was changed (docs/asc.md).
+
+def find_build(api, app_id, number, version):
+    """The one build numbered `number` (of `version`, when given). Refuses none or several."""
+    params = {"filter[app]": app_id, "filter[version]": number, "limit": 200}
+    if version:
+        params["filter[preReleaseVersion.version]"] = version
+    doc = api.get_all("/v1/builds", params, note="find the build")
+    if doc is None:
+        return {"id": "{build-id}", "attributes": {"version": number}}
+    exact = [b for b in doc["data"] if attrs(b).get("version") == number]
+    of = f" of {version}" if version else ""
+    if not exact:
+        raise Fail(f"App Store Connect lists no build {number}{of}.", 1)
+    if len(exact) > 1:
+        raise Fail(f"App Store Connect lists {len(exact)} builds numbered {number}{of}; "
+                   + ("name the version with --version." if not version else "this command cannot tell them apart."), 1)
+    return exact[0]
+
+
+def beta_localizations(api, build_id):
+    doc = api.get_all(f"/v1/builds/{build_id}/betaBuildLocalizations", {"limit": 200},
+                      note="read the build's What to Test localizations")
+    return None if doc is None else doc["data"]
+
+
+def read_given_text(args):
+    """--text or --file, exactly as given: no strip, no newline added or removed."""
+    if args.text is not None:
+        text = args.text
+    else:
+        try:
+            with open(args.file, encoding="utf-8", newline="") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            raise Fail(f"Cannot read {args.file}: {e}", 2)
+    if not text.strip():
+        raise Fail("The What to Test text is empty.", 2)
+    return text
+
+
+def cmd_what_to_test(api, args):
+    app_id = find_app(api, args.app)
+    build = find_build(api, app_id, args.build, args.version)
+    locs = beta_localizations(api, build["id"])
+    if locs is None:
+        return
+    api.say(f"Build {args.build}" + (f" of {args.version}" if args.version else "") + ": What to Test")
+    if not locs:
+        api.say("(no localizations yet)")
+    for loc in sorted(locs, key=lambda l: attrs(l).get("locale") or ""):
+        api.say(f"{attrs(loc).get('locale')}:")
+        for line in indent(attrs(loc).get("whatsNew")):
+            api.say(line)
+
+
+def cmd_set_what_to_test(api, args):
+    text = read_given_text(args)
+    app_id = find_app(api, args.app)
+    build = find_build(api, app_id, args.build, args.version)
+    locs = beta_localizations(api, build["id"])
+    body_attrs = {"whatsNew": text}
+    if locs is None:  # dry run: whether the locale exists is unknown, so show both requests
+        locale = args.locale or "{locale}"
+        confirm(api, args, [f"What to Test of build {args.build} ({locale}) to:"] + indent(text))
+        api.write("PATCH", "/v1/betaBuildLocalizations/{beta-build-localization-id}",
+                  resource("betaBuildLocalizations", body_attrs, rid="{beta-build-localization-id}"),
+                  note=f"if the build already has a localization for {locale}")
+        api.write("POST", "/v1/betaBuildLocalizations",
+                  resource("betaBuildLocalizations", {"locale": locale, **body_attrs}, {"build": ("builds", build["id"])}),
+                  note="if it has none")
+        return
+    have = ", ".join(sorted(attrs(l).get("locale", "?") for l in locs)) or "none"
+    if args.locale:
+        match = [l for l in locs if attrs(l).get("locale") == args.locale]
+        if len(match) > 1:
+            raise Fail(f"Build {args.build} has {len(match)} {args.locale} localizations; change it in App Store Connect.", 1)
+        loc, locale = (match[0] if match else None), args.locale
+    elif len(locs) == 1:
+        loc, locale = locs[0], attrs(locs[0]).get("locale")
+    elif not locs:
+        raise Fail(f"Build {args.build} has no What to Test localization yet; name the locale to add with --locale.", 2)
+    else:
+        raise Fail(f"Build {args.build} has several localizations ({have}); name one with --locale.", 2)
+    current = attrs(loc).get("whatsNew") if loc else None
+    if loc and current == text:
+        api.say(f"What to Test for {locale} already matches. Nothing to do.")
+        return
+    if loc:
+        confirm(api, args, [f"What to Test of build {args.build} ({locale}), from:"] + indent(current) + ["to:"] + indent(text))
+        api.write("PATCH", f"/v1/betaBuildLocalizations/{loc['id']}",
+                  resource("betaBuildLocalizations", body_attrs, rid=loc["id"]))
+        api.say(f"What to Test for {locale} updated.")
+    else:
+        confirm(api, args, [f"What to Test of build {args.build}: add {locale} (it has: {have}), text:"] + indent(text))
+        api.write("POST", "/v1/betaBuildLocalizations",
+                  resource("betaBuildLocalizations", {"locale": locale, **body_attrs}, {"build": ("builds", build["id"])}))
+        api.say(f"What to Test for {locale} added.")
+
+
 def cmd_submit(api, args):
     app_id = find_app(api, args.app)
     version = find_version(api, app_id, args.version, args.platform)
@@ -914,6 +1021,17 @@ def build_parser():
         c.add_argument("--locale", help="needed when the version has more than one localization")
     c = add("attach-build", cmd_attach_build, "Attach a processed build to a version.", write=True, version=True)
     c.add_argument("--build", required=True, help="build number")
+    c = add("what-to-test", cmd_what_to_test, "Show a build's TestFlight What to Test, per locale.")
+    c.add_argument("--build", required=True, help="build number")
+    c.add_argument("--version", help="version string; needed when two builds share the number")
+    c = add("set-what-to-test", cmd_set_what_to_test,
+            "Set a build's TestFlight What to Test, exactly as given (no local length limit).", write=True)
+    c.add_argument("--build", required=True, help="build number")
+    c.add_argument("--version", help="version string; needed when two builds share the number")
+    c.add_argument("--locale", help="needed when the build has several localizations, or none yet")
+    given = c.add_mutually_exclusive_group(required=True)
+    given.add_argument("--text", help="the text (use --text=... when it starts with a dash)")
+    given.add_argument("--file", help="UTF-8 text file, sent byte for byte")
     c = add("start-build", cmd_start_build, "Start an Xcode Cloud build on a named workflow.", write=True)
     c.add_argument("workflow", help="workflow name, e.g. 'Release Flow'")
     c.add_argument("--branch", default="main")

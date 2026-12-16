@@ -2,7 +2,8 @@
 
 A client for the App Store Connect API, so Claude can do the release steps
 Joe does by hand: read builds and versions, paste What's New, attach the
-build, start Release Flow, submit, and enter Game Center items.
+build, set TestFlight's What to Test, start Release Flow, submit, and enter
+Game Center items.
 
 **Status: the read-only commands work; no write has run yet.** On 2026-12-09
 `apps`, `versions`, `builds`, `whats-new` and `testflight-feedback` ran
@@ -17,10 +18,14 @@ Which writes have run live (update this list after each first live run):
 | `create-version` | not yet | yes (`--step create-version`) |
 | `set-whats-new` | not yet | yes (`--step whats-new`) |
 | `attach-build` | not yet | yes (`--step attach-build`) |
+| `set-what-to-test` | not yet | yes (`--step what-to-test`) |
 | `set-promo-text` | not yet | no |
 | `start-build` | not yet | no |
 | `submit` | not yet | never: submitting is Joe's click |
 | `achievements`, `leaderboards` | not yet | no |
+
+The read `what-to-test` came later than the 2026-12-09 run and has not run
+live either.
 
 Each write's first live run is made on a real release, one at a time, with
 its output read before the next: `bin/ship.sh <repo> --prepare-only --step
@@ -72,10 +77,12 @@ nobody should try it against them.
 | `builds <app> [--limit N]` | Build number, processing state, upload date, and the commit Xcode Cloud built it from |
 | `testflight-feedback <app> [--limit N]` | Recent screenshot and crash feedback (testers' email addresses are not printed) |
 | `whats-new <app> <version> [--locale L]` | Current What's New and promotional text |
+| `what-to-test <app> --build N [--version V]` | A build's TestFlight What to Test, for each locale |
 | `create-version <app> <version> [--release-type T]` | Creates the version |
 | `set-whats-new <app> <version> --file F [--locale L]` | Sets What's New from a text file |
 | `set-promo-text <app> <version> --file F [--locale L]` | Sets promotional text from a text file |
 | `attach-build <app> <version> --build N` | Attaches build N (must be processed, not expired) |
+| `set-what-to-test <app> --build N [--version V] [--locale L] (--text T \| --file F)` | Sets build N's TestFlight What to Test, exactly as given (below) |
 | `start-build <app> <workflow> [--branch main]` | Starts an Xcode Cloud build on the named workflow |
 | `submit <app> <version> --build N` | Adds the version for review and submits it; refuses unless build N is the one attached |
 | `achievements <app> --file F` | Creates or updates Game Center achievements from JSON |
@@ -125,6 +132,35 @@ with `name` and optionally `description`, `formatterOverride`,
 `formatterSuffix` and `formatterSuffixSingular`. An unknown key is refused,
 so a typo cannot become a half-made item.
 
+### TestFlight What to Test
+
+`set-what-to-test` sets the "What to Test" text testers see for one build.
+Apple's resource is `BetaBuildLocalization` (type `betaBuildLocalizations`,
+attributes `locale` and `whatsNew`, which is the What to Test text). The
+command reads `GET /v1/builds/{id}/betaBuildLocalizations`, then either
+changes the locale's text with `PATCH /v1/betaBuildLocalizations/{id}`
+(attribute `whatsNew`) or, when the build has no localization for that
+locale, adds one with `POST /v1/betaBuildLocalizations` (attributes `locale`
+and `whatsNew`, relationship `build`). These shapes were checked against
+Apple's API documentation pages on 2026-12-16.
+
+- The build is found by number (`--build`), narrowed by `--version` when
+  given. No build with that number, or more than one (then `--version` is
+  needed), is refused before any write.
+- The locale: `--locale`, or the build's only localization. With several
+  and no `--locale`, or none yet and no `--locale`, it is refused (exit 2).
+- The text comes from `--text` or `--file` and is sent byte for byte: no
+  trimming, newlines and `\r\n` kept, quotes and emoji as written. A text
+  that starts with a dash goes in a file or as `--text=-...`. Empty text
+  (or only white space) is refused.
+- Text that already matches exactly is "already matches", with no write.
+- **No length limit is checked here, on purpose.** Neither Apple's API
+  documentation nor App Store Connect Help states one for this field (Help's
+  4000 is for the App Store's What's New), and this script does not invent
+  limits. If Apple refuses the text, the command fails (exit 1) with
+  Apple's own error, scrubbed of credentials like every other error, and
+  nothing else was changed: it is one request.
+
 ## What it does not do, and why
 
 - **Xcode Cloud hours left.** Apple's API has no usage endpoint. The Usage
@@ -139,28 +175,16 @@ so a typo cannot become a half-made item.
   end, so the command sends nothing for that item, says "Skipped" with what
   it did not change, and exits 1.
 - **Apps in a Game Center group.** Refused; the items belong to the group.
-- **TestFlight "What to Test" (`set-what-to-test`).** Left out on
-  2026-12-16. Apple's API documentation confirms the endpoints and the
-  resource: `BetaBuildLocalization` (type `betaBuildLocalizations`,
-  attributes `locale` and `whatsNew`, the What to Test text), read with
-  `GET /v1/builds/{id}/betaBuildLocalizations`, created with
-  `POST /v1/betaBuildLocalizations` (`locale` required, relationship `build`)
-  and changed with `PATCH /v1/betaBuildLocalizations/{id}` (`whatsNew` only).
-  But neither the API documentation nor App Store Connect Help states the
-  field's length limit (Help gives 4000 for the App Store's What's New, not
-  for TestFlight's text), and a write must check the limit before any
-  request. Once the limit is confirmed (from Apple's documentation, or the
-  field in App Store Connect), the command is those three requests; until
-  then `bin/ship.sh --prepare` prints the Ship Card's What to Test for Joe
-  to paste.
 
 Unproven until a first live run, because Apple's documentation leaves them
 open: the inline `${new-version}` id used when creating a Game Center item
 (the schema requires a version to be created with the item and shows no
 example); whether an App Manager team key may start an Xcode Cloud build and
 read TestFlight feedback (Apple's role table covers the website, not the
-API); and whether promotional text can be changed through the API on a live
-version (the website allows it).
+API); whether promotional text can be changed through the API on a live
+version (the website allows it); and whether a newly processed build already
+has a What to Test localization (if it has none, `set-what-to-test` needs
+`--locale`, which `bin/ship.sh` passes from `ship.locale`).
 
 ## How "Shipping a version" would change
 
@@ -184,7 +208,8 @@ What's New and submits. With the script, after Joe says QA passed and the
 help rows are decided:
 
 1. Claude runs `create-version`, `set-whats-new` (from the Ship Card's What's
-   New) and `attach-build --build N`, each shown first without `--yes`.
+   New), `attach-build --build N`, and `set-what-to-test --build N` (from the
+   Ship Card's What to Test), each shown first without `--yes`.
 2. Joe says "submit build N". Submitting is his decision to ship, the same as
    merging the release PR.
 3. Claude runs `asc.py submit <app> <version> --build N --yes`. It refuses if
