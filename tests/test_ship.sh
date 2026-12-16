@@ -121,10 +121,20 @@ def opt(name):
 brk = os.environ.get("FAKE_XCB_BREAK", "")
 if a and a[0] == "archive":
     if brk == "archive-fail":
+        # A compile error: its error line, then the source line Swift quotes
+        # (which reads like a signing failure but is not an error line), then
+        # more output than ship.sh's last lines of the log show.
+        print("/src/XShip/App.swift:3:5: error: cannot find 'Widgte' in scope")
+        print('    Text("No Accounts: unauthorized, Forbidden (401)")')
+        for k in range(60):
+            print(f"CompileSwift normal arm64 /src/XShip/File{k}.swift")
         print("Command line invocation:\n    /usr/bin/xcodebuild " + " ".join(a))
         sys.exit("** ARCHIVE FAILED **")
     if brk == "archive-key-denied" and "-authenticationKeyPath" in a:
         sys.exit("error: No signing certificate for the key")
+    if brk == "archive-all-denied":
+        sys.exit("error: No Accounts: Add a new account in Accounts settings." if "-authenticationKeyPath" not in a
+                 else "error: Signing for \"XShip\" requires a development team.")
     pbx = open(os.path.join(opt("-project"), "project.pbxproj")).read()
     os.makedirs(opt("-archivePath"))
     xcconfig = os.path.join(os.path.dirname(opt("-project")), "Versions.xcconfig")
@@ -142,6 +152,11 @@ elif "-exportArchive" in a:
     # The real xcodebuild prints its whole command line, key arguments included.
     print("Command line invocation:\n    /usr/bin/xcodebuild " + " ".join(a))
     if brk == "export-fail":
+        sys.exit("** EXPORT FAILED **")
+    if brk == "export-noisy-fail":
+        print("error: exportArchive: The data couldn't be read because it isn't in the correct format.")
+        for k in range(60):
+            print(f"IDEDistribution step {k}")
         sys.exit("** EXPORT FAILED **")
     if brk == "export-key-denied" and "-authenticationKeyPath" in a:
         sys.exit("error: exportArchive Cloud signing permission error")
@@ -898,6 +913,13 @@ if [[ $CODE -ne 0 ]] && grep -q 'Command line invocation' <<<"$OUT" && grep -q -
    && grep -q 'both sign-ins failed; the key attempt said: .*EXPORT FAILED' <<<"$OUT" && ! grep -q -F -e "SIGNKEY99" -e "$T/signing.json" <<<"$OUT"; then
   ok "ship: a failed export shows xcodebuild's command line with the key's values scrubbed, and the key attempt's error"
 else bad "ship: failed-export output (exit $CODE): $(tail -n 6 <<<"$OUT")"; fi
+# An export error line far from the end of the output is still shown; the export still tries the Xcode account.
+E0=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
+FAKE_XCB_BREAK=export-noisy-fail ship "$A" --rehearse
+if [[ $CODE -ne 0 && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $((E0 + 2)) ]] \
+   && grep -q "^    | error: exportArchive: The data couldn't be read" <<<"$OUT"; then
+  ok "ship: a failed export shows its error lines from the whole output, after trying both sign-ins"
+else bad "ship: export error lines (exit $CODE): $(tail -n 6 <<<"$OUT")"; fi
 # A signing key that is configured but cannot be loaded stops the export; it is not a silent fall back.
 echo '{broken' >"$T/signing-broken.json"
 E0=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
@@ -1735,6 +1757,9 @@ printf 'build/\n*.xcuserstate\n' >"$A/.gitignore"
 cat >"$A/scripts/test.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "tests $* in $(pwd)" >>"$FAKE_LOG"
+# Like the toolkit's bin/test.sh: its log and result bundle go to TEST_OUTPUT_DIR.
+echo "test-output ${TEST_OUTPUT_DIR:-unset}" >>"$FAKE_LOG"
+[ -z "${TEST_OUTPUT_DIR:-}" ] || { mkdir -p "$TEST_OUTPUT_DIR/XShip-test-bundle/result.xcresult" && echo log >"$TEST_OUTPUT_DIR/XShip-test.log"; }
 # The preflight commands ran in this copy first; it must be the commit again.
 if [ -e qa-report.txt ] || [ -n "$(git status --porcelain)" ]; then echo "tests: the copy is not the commit" >&2; exit 3; fi
 echo "// touched by the tests" >>XShip/App.swift
@@ -1814,6 +1839,9 @@ xbadcfg "an unknown {token} in a preflight command is refused" 'x["preflight"][1
 xbadcfg "an empty preflight command is refused" 'x["preflight"].append([])' "preflight\[2\] must be a command"
 xbadcfg "an unknown key in a preflight entry is refused" 'x["preflight"][0]["if"] = "x"' "unknown keys in ship.xcode.preflight\[0\]"
 xbadcfg "equal version and build keys are refused" 'x["buildKey"] = "MARKETING_VERSION"' "versionKey and buildKey must differ"
+xbadcfg "requiredIfChanged without ifExists is refused" 'x["preflight"][1] = {"command": ["scripts/qa.sh"], "requiredIfChanged": ["Models/**"]}' "preflight\[1\].requiredIfChanged needs ifExists"
+xbadcfg "an empty requiredIfChanged is refused" 'x["preflight"][0]["requiredIfChanged"] = []' "preflight\[0\].requiredIfChanged must be a non-empty list of path globs"
+xbadcfg "a requiredIfChanged glob outside the repo is refused" 'x["preflight"][0]["requiredIfChanged"] = ["../Models/*.swift"]' "requiredIfChanged: '../Models/\*.swift' must be a path glob inside the repo"
 rm -rf "$T/xbad"
 
 # --- preflight: each new check stops the run before the tests, the commands, and the build ----------------------
@@ -1924,6 +1952,8 @@ else bad "xcode: --rehearse (exit $CODE): $(tail -n 6 <<<"$OUT")"; fi
    && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $((X_E + 1)) ]] && ok "xcode: --rehearse runs the preflight commands, the tests, the archive, and the export, once each" \
   || bad "xcode: --rehearse stages (tests $X_T -> $(calls tests), qa $X_Q -> $(calls qa), archive $X_A -> $(calls "xcodebuild archive"))"
 grep -q "^tests --unit-only in $T/shiphome/run-XShip" "$FAKE_LOG" && ok "xcode: the tests run in the scratch copy" || bad "xcode: tests ran elsewhere"
+grep -q "^test-output $T/shiphome/run-XShip\.[^/]*/test-output$" <<<"$(grep '^test-output ' "$FAKE_LOG" | tail -n 1)" \
+  && ok "xcode: the tests' log and result bundle (TEST_OUTPUT_DIR) go in the scratch folder" || bad "xcode: TEST_OUTPUT_DIR: $(grep '^test-output ' "$FAKE_LOG" | tail -n 1)"
 ARCH=$(grep '^xcodebuild archive' "$FAKE_LOG" | tail -n 1)
 if grep -q -- "^xcodebuild archive -project $T/shiphome/run-XShip\.[^/ ]*/src/XShip.xcodeproj -scheme XShip -configuration Release -destination generic/platform=iOS -archivePath $T/shiphome/run-XShip\.[^/ ]*/XShip.xcarchive -derivedDataPath $T/shiphome/run-XShip\.[^/ ]*/DerivedData -allowProvisioningUpdates -authenticationKeyPath " <<<"$ARCH"; then
   ok "xcode: xcodebuild archive, Release, generic iOS, archive and DerivedData in the scratch folder, signed in with the key"
@@ -1947,16 +1977,28 @@ ASC_KEY_ID="" ASC_ISSUER_ID="" ASC_KEY_PATH="" ship "$A" --rehearse
 # --- tests, archive, and .ipa failures -------------------------------------------------------------------------------
 FAKE_TEST_EXIT=1 fails_before_upload "xcode: failing tests stop the run" tests "the tests failed (scripts/test.sh --unit-only)" --rehearse
 nothing_left && ok "xcode: the tests' DerivedData of the scratch copy is deleted after a failure too" || bad "xcode: DerivedData left: $(ls -A "$T/dd")"
+# A compile error with the key configured: one archive, no second try with
+# the Xcode account, and the error line shown though it is far from the end.
+A0=$(calls "xcodebuild archive")
 FAKE_XCB_BREAK=archive-fail fails_before_upload "xcode: a failed archive stops the run" build "xcodebuild archive failed" --rehearse
 grep -q 'Command line invocation' <<<"$OUT" && grep -q -F -- '-authenticationKeyID [redacted]' <<<"$OUT" && ! grep -q -F -e "$ASC_KEY_ID" -e "$ASC_KEY_PATH" <<<"$OUT" \
-  && grep -q 'archive: both sign-ins failed; the key attempt said: .*ARCHIVE FAILED' <<<"$OUT" \
-  && ok "xcode: a failed archive shows xcodebuild's output with the key's values scrubbed, and the key attempt's error" || bad "xcode: archive failure output: $(tail -n 8 <<<"$OUT")"
+  && ok "xcode: a failed archive shows xcodebuild's output with the key's values scrubbed" || bad "xcode: archive failure output: $(tail -n 8 <<<"$OUT")"
+if [[ $(calls "xcodebuild archive") -eq $((A0 + 1)) ]] && ! grep -q -e 'could not sign; trying the Xcode account' -e 'both sign-ins failed' <<<"$OUT" \
+   && grep -q "^    | /src/XShip/App.swift:3:5: error: cannot find 'Widgte' in scope$" <<<"$OUT" \
+   && grep -q 'archive: failed with the App Store Connect key, and not at signing; not trying the Xcode account' <<<"$OUT"; then
+  ok "xcode: a compile error is one archive, not retried with the Xcode account, and its error line is shown"
+else bad "xcode: compile error (archives $A0 -> $(calls "xcodebuild archive")): $(tail -n 12 <<<"$OUT")"; fi
 A0=$(calls "xcodebuild archive")
 FAKE_XCB_BREAK=archive-key-denied ship "$A" --rehearse
 if [[ $CODE -eq 0 && $(calls "xcodebuild archive") -eq $((A0 + 2)) ]] && ! grep -q -- '-authenticationKeyPath' <<<"$(grep '^xcodebuild archive' "$FAKE_LOG" | tail -n 1)" \
    && grep -q '^ship: build: archived .*signed in with the Xcode account$' <<<"$OUT"; then
   ok "xcode: an archive the key cannot sign is tried again with the Xcode account"
 else bad "xcode: archive fallback (exit $CODE): $(tail -n 4 <<<"$OUT")"; fi
+A0=$(calls "xcodebuild archive")
+FAKE_XCB_BREAK=archive-all-denied fails_before_upload "xcode: an archive neither sign-in can sign stops the run" build "xcodebuild archive failed" --rehearse
+[[ $(calls "xcodebuild archive") -eq $((A0 + 2)) ]] && grep -q 'archive: both sign-ins failed; the key attempt said: error: Signing for "XShip" requires a development team' <<<"$OUT" \
+  && grep -q '^    | error: No Accounts: Add a new account' <<<"$OUT" \
+  && ok "xcode: ... after trying both, with each attempt's error" || bad "xcode: both sign-ins failed (archives $A0 -> $(calls "xcodebuild archive")): $(tail -n 6 <<<"$OUT")"
 ASC_SIGNING_CONFIG="$T/signing.json" ship "$A" --rehearse
 [[ $CODE -eq 0 ]] && grep -q -- '-authenticationKeyID SIGNKEY99' <<<"$(grep '^xcodebuild archive' "$FAKE_LOG" | tail -n 1)" \
   && ok "xcode: the archive uses the separate signing key when one is configured" || bad "xcode: archive signing key (exit $CODE)"
@@ -1971,6 +2013,25 @@ for c in "appex-build|PlugIns/Widgets.appex in the .ipa is 2.0.0 (1), the app is
   FAKE_XCB_BREAK=${c%%|*} fails_before_upload "xcode .ipa check: ${c%%|*}" export "${c#*|}" --rehearse
 done
 nothing_left && ok "xcode: no failed run left anything" || bad "xcode: left $(ls -A "$T/shiphome" "$T/dd")"
+
+# --- a killed run's DerivedData is deleted by the next run ------------------------------------------------------------
+# ddfolder <name> <workspace path>: a DerivedData folder as Xcode makes one.
+ddfolder() {
+  mkdir -p "$T/dd/$1"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>WorkspacePath</key><string>%s</string></dict></plist>\n' "$2" >"$T/dd/$1/info.plist"
+}
+mkdir -p "$T/shiphome/run-XShip.killed1/src"
+ddfolder XShip-killed "$T/shiphome/run-XShip.killed1/src/XShip.xcodeproj"   # its run folder is still there
+ddfolder XShip-older "$T/shiphome/run-XShip.gone22/src/XShip.xcodeproj"     # its run folder was deleted earlier
+ddfolder XShip-kept "$T/shiphome/XShip-1.0-1/XShip.xcodeproj"               # in SHIP_HOME, not a run folder
+ddfolder XShip-mine "$A/XShip.xcodeproj"                                      # Joe's own build of the repo
+ship "$A" --rehearse
+if [[ $CODE -eq 0 && ! -e "$T/dd/XShip-killed" && ! -e "$T/dd/XShip-older" && -d "$T/dd/XShip-kept" && -d "$T/dd/XShip-mine" && -d "$T/dd/Other-keep" ]] \
+   && grep -q "^ship: deleting $T/dd/XShip-killed, Xcode build data of a ship that was killed$" <<<"$OUT" \
+   && grep -q "^ship: deleting $T/dd/XShip-older, Xcode build data of a ship that was killed$" <<<"$OUT"; then
+  ok "xcode: a run deletes the DerivedData of killed runs' scratch copies, and nothing else in DerivedData"
+else bad "xcode: stale DerivedData (exit $CODE, left $(ls -A "$T/dd" | tr '\n' ' ')): $(grep -e deleting -e FAILED <<<"$OUT")"; fi
+rm -rf "$T/dd/XShip-kept" "$T/dd/XShip-mine"
 
 # --- --no-upload, --upload-only, a full ship, --verify-only -----------------------------------------------------------
 git -C "$A" reset -q --hard "$(git -C "$A" rev-parse origin/main)"
@@ -2013,6 +2074,87 @@ ship "$A" --verify-only
   && ok "xcode: --verify-only finishes the run with no preflight command, test, build, or upload" || bad "xcode: --verify-only (exit $CODE): $(tail -n 3 <<<"$OUT")"
 [[ -z "$(git -C "$A" status --porcelain)" ]] && ok "xcode: the repo itself is never written to" || bad "xcode: the repo changed: $(git -C "$A" status --porcelain)"
 grep -q -F "SIGNKEY99" "$ALL_OUT" && bad "xcode: the signing key id was printed" || ok "xcode: the signing key id is not printed"
+
+# --- requiredIfChanged: a skipped preflight command becomes required when matching files changed ---------------------
+# v2.0.0 is on XB32 (above). The schema export goes away, and the schema
+# command is required when anything under Models/ (any depth) changed since
+# the previous release tag.
+xedit .claude/app.json 's.replace("\"ifExists\": \"cloudkit/production.ckdb\"}", "\"ifExists\": \"cloudkit/production.ckdb\", \"requiredIfChanged\": [\"Models/**/*.swift\", \"XShip/Schema?.swift\"]}")'
+git -C "$A" rm -q cloudkit/production.ckdb
+xchange Versions.xcconfig 's.replace("= 32", "= 33")' "build 33, no model change"
+X_S=$(calls schema); X_T=$(calls tests)
+ship "$A" --no-upload
+if [[ $CODE -eq 0 && $(calls schema) -eq $X_S ]] \
+   && grep -q "^ship: preflight: skipped scripts/schema.sh cloudkit/production.ckdb (no cloudkit/production.ckdb in the commit; no file matching requiredIfChanged changed since v2.0.0)$" <<<"$OUT"; then
+  ok "xcode requiredIfChanged: nothing matching changed since the last tag: skipped, and says so"
+else bad "xcode requiredIfChanged skip (exit $CODE): $(grep -e preflight -e FAILED <<<"$OUT")"; fi
+rm -rf "$T/shiphome"/XShip-*
+mkdir -p "$A/Models/Deep/Sub"; echo "// model" >"$A/Models/Item.swift"; echo "// model" >"$A/Models/Deep/Sub/Route.swift"; echo "notes" >"$A/Models/README.md"
+xrelease "model change"
+X_T=$(calls tests); X_A=$(calls "xcodebuild archive")
+fails_before_upload "xcode requiredIfChanged: a model change with no schema export stops a real run" preflight \
+  "scripts/schema.sh cloudkit/production.ckdb is required: no cloudkit/production.ckdb in the commit, and 2 file(s) matching requiredIfChanged changed since v2.0.0$" --no-upload
+[[ $(calls tests) -eq $X_T && $(calls "xcodebuild archive") -eq $X_A ]] && ok "xcode requiredIfChanged: ... before the tests and the build" || bad "xcode requiredIfChanged: went on past preflight"
+ship "$A" --rehearse
+[[ $CODE -eq 0 ]] && grep -q "^ship: preflight: REHEARSAL WARNING: a real ship would fail here: scripts/schema.sh cloudkit/production.ckdb is required: no cloudkit/production.ckdb in the commit, and 2 file(s) matching requiredIfChanged changed since v2.0.0$" <<<"$OUT" \
+  && ok "xcode requiredIfChanged: --rehearse passes, with a line saying a real ship would fail" || bad "xcode requiredIfChanged rehearse (exit $CODE): $(grep -e preflight -e FAILED <<<"$OUT")"
+git -C "$A" tag v2.0.1   # a tag on HEAD itself is not the previous release
+ship "$A" --rehearse
+grep -q "REHEARSAL WARNING: a real ship would fail here: .* 2 file(s) matching requiredIfChanged changed since v2.0.0$" <<<"$OUT" \
+  && ok "xcode requiredIfChanged: a tag on HEAD itself is not the previous release" || bad "xcode requiredIfChanged tag on HEAD: $(grep -e preflight <<<"$OUT")"
+git -C "$A" tag -d v2.0.1 >/dev/null
+xedit .claude/app.json 's.replace("\"Models/**/*.swift\", ", "")'; git -C "$A" add -A; git -C "$A" commit -qm "only the Schema glob"
+ship "$A" --rehearse
+[[ $CODE -eq 0 ]] && grep -q "^ship: preflight: skipped scripts/schema.sh cloudkit/production.ckdb (no cloudkit/production.ckdb in the commit; no file matching requiredIfChanged changed since v2.0.0); a real ship would skip it too$" <<<"$OUT" \
+  && ok "xcode requiredIfChanged: --rehearse says a real ship would skip it when nothing matching changed" || bad "xcode requiredIfChanged rehearse skip: $(grep -e preflight <<<"$OUT")"
+git -C "$A" reset -q --hard HEAD~1
+git -C "$A" tag -d v2.0.0 >/dev/null   # no earlier release tag at all
+ship "$A" --rehearse
+grep -q "REHEARSAL WARNING: a real ship would fail here: .* and 2 file(s) matching requiredIfChanged counted as changed: there is no earlier v\* tag$" <<<"$OUT" \
+  && ok "xcode requiredIfChanged: with no earlier tag, every matching file counts as changed" || bad "xcode requiredIfChanged no tag: $(grep -e preflight <<<"$OUT")"
+git -C "$A" tag v2.0.0 "$XB32"
+mkdir -p "$A/cloudkit"; echo "DEFINE SCHEMA" >"$A/cloudkit/production.ckdb"; xrelease "schema export with the model change"
+X_S=$(calls schema)
+ship "$A" --rehearse
+[[ $CODE -eq 0 && $(calls schema) -eq $((X_S + 1)) ]] && ! grep -q -e 'requiredIfChanged' -e 'REHEARSAL WARNING' <<<"$OUT" \
+  && ok "xcode requiredIfChanged: with the export committed the command runs as before" || bad "xcode requiredIfChanged with export (exit $CODE): $(grep -e preflight <<<"$OUT")"
+
+# changed-since-release on its own: the ** and ? globs, and the tags it picks.
+G="$T/globrepo"; git init -q "$G"
+mkdir -p "$G/a/b/c" "$G/x"; for f in top.swift a/one.swift a/b/c/deep.swift a/b/c/deep.txt x/M1.swift x/M12.swift; do echo 1 >"$G/$f"; done
+git -C "$G" add -A; git -C "$G" commit -qm one
+chg() { python3 "$K/lib/ship.py" changed-since-release "$G" HEAD "$@" | tr '\n' ' '; }
+[[ "$(chg 'a/**/*.swift')" == "CHG_BASE='' CHG_COUNT=2 " ]] && ok "changed-since-release: no tag counts every matching file; ** matches zero folders and several" || bad "changed-since-release no tag: $(chg 'a/**/*.swift')"
+[[ "$(chg '*.swift' 'x/M?.swift')" == "CHG_BASE='' CHG_COUNT=2 " ]] && ok "changed-since-release: * and ? never cross a folder" || bad "changed-since-release * ?: $(chg '*.swift' 'x/M?.swift')"
+[[ "$(chg 'a/**')" == "CHG_BASE='' CHG_COUNT=3 " ]] && ok "changed-since-release: a trailing ** is everything below" || bad "changed-since-release a/**: $(chg 'a/**')"
+git -C "$G" tag v1.9.0; git -C "$G" tag v1.10.0
+echo 2 >"$G/a/b/c/deep.swift"; git -C "$G" commit -qam two; git -C "$G" tag v1.10.1
+[[ "$(chg 'a/**/*.swift')" == "CHG_BASE=v1.10.0 CHG_COUNT=1 " ]] && ok "changed-since-release: the newest v* tag below HEAD (by version, not HEAD's own)" || bad "changed-since-release tags: $(chg 'a/**/*.swift')"
+git -C "$G" checkout -q -b off HEAD~1; git -C "$G" commit -q --allow-empty -m offshoot; git -C "$G" tag v99.0.0; git -C "$G" checkout -q -
+[[ "$(chg 'a/**/*.swift')" == "CHG_BASE=v1.10.0 CHG_COUNT=1 " ]] && ok "changed-since-release: a tag that is not an ancestor of HEAD is never the base" || bad "changed-since-release non-ancestor tag: $(chg 'a/**/*.swift')"
+
+# --- .xcconfig #include and $(inherited) ---------------------------------------------------------------------------------
+XC="$T/xcc"; mkdir -p "$XC/sub"
+printf 'MARKETING_VERSION = 2.0.0\nCURRENT_PROJECT_VERSION = 30\nOTHER = base\n' >"$XC/sub/Versions.xcconfig"
+printf '#include "sub/Versions.xcconfig"\nCURRENT_PROJECT_VERSION = 31\nMARKETING_VERSION = $(inherited)\nOTHER = $(inherited) more\nONLY_UP = $(inherited)\n#include? "missing.xcconfig"\n' >"$XC/Target.xcconfig"
+xcc() { python3 -c 'import sys, json; sys.path.insert(0, sys.argv[1]); import ship; print(json.dumps(ship.parse_xcconfig(sys.argv[2]), sort_keys=True))' "$K/lib" "$@" 2>&1; }
+[[ "$(xcc "$XC/Target.xcconfig")" == '{"CURRENT_PROJECT_VERSION": "31", "MARKETING_VERSION": "2.0.0", "ONLY_UP": "$(inherited)", "OTHER": "base more"}' ]] \
+  && ok "xcconfig: #include is read in place, a later line wins, and a later \$(inherited) is the included value (not the next level up)" || bad "xcconfig include: $(xcc "$XC/Target.xcconfig")"
+printf '#include "nowhere.xcconfig"\n' >"$XC/Bad.xcconfig"
+grep -q "cannot read nowhere.xcconfig" <<<"$(xcc "$XC/Bad.xcconfig")" && ok "xcconfig: a missing #include stops the check" || bad "xcconfig missing include: $(xcc "$XC/Bad.xcconfig")"
+printf '#include "Loop.xcconfig"\n' >"$XC/Loop.xcconfig"
+grep -q "Loop.xcconfig includes itself" <<<"$(xcc "$XC/Loop.xcconfig")" && ok "xcconfig: an #include loop stops the check" || bad "xcconfig loop: $(xcc "$XC/Loop.xcconfig")"
+# End to end: the widget's configurations based on an .xcconfig that includes
+# the version file and says $(inherited).
+git -C "$A" reset -q --hard "$(git -C "$A" rev-parse origin/main)"
+printf '#include "Versions.xcconfig"\nCURRENT_PROJECT_VERSION = $(inherited)\n' >"$A/Widget.xcconfig"
+xedit "$PBX" 's.replace("F4 /* Versions.xcconfig */ = {isa", "F5 = {isa = PBXFileReference; path = Widget.xcconfig; sourceTree = \"<group>\"; };\n\t\tF4 /* Versions.xcconfig */ = {isa").replace("C2D /* Debug */ = {\n\t\t\tisa = XCBuildConfiguration;", "C2D /* Debug */ = {\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbaseConfigurationReference = F5;").replace("C2R /* Release */ = {\n\t\t\tisa = XCBuildConfiguration;", "C2R /* Release */ = {\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbaseConfigurationReference = F5;").replace("F4 /* Versions.xcconfig */,\n", "F4 /* Versions.xcconfig */,\n\t\t\t\tF5,\n")'
+XSRC=$(python3 "$K/lib/ship.py" xcode-source "$A" XShip.xcodeproj Versions.xcconfig MARKETING_VERSION CURRENT_PROJECT_VERSION XShip 2>&1 | tr "\n" " " || true)
+[[ "$XSRC" == *"SRC_BUILD=33 "* && "$XSRC" == *"SRC_TARGETS='XShip XShipWidgets'"* ]] && ok "xcconfig: a target based on an .xcconfig that includes the version file passes" || bad "xcconfig e2e: $XSRC"
+printf '#include "Versions.xcconfig"\nCURRENT_PROJECT_VERSION = 34\n' >"$A/Widget.xcconfig"
+grep -q "build mismatch: target XShipWidgets (Debug) has CURRENT_PROJECT_VERSION 34" <<<"$(python3 "$K/lib/ship.py" xcode-source "$A" XShip.xcodeproj Versions.xcconfig MARKETING_VERSION CURRENT_PROJECT_VERSION XShip 2>&1)" \
+  && ok "xcconfig: ... and one whose later line overrides the included build is caught" || bad "xcconfig e2e override"
+git -C "$A" checkout -q -- . && rm -f "$A/Widget.xcconfig"
 
 # --- credentials never appear in any output -------------------------------------------------------------------------------------
 LEAKS=""

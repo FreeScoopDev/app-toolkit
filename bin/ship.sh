@@ -351,7 +351,10 @@ if git -C "$SHIP_HOME" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   usage_die "SHIP_HOME $SHIP_HOME is inside a git checkout; builds go outside every repo"
 fi
 # Holding the lock, no other ship is running, so any run-* folder here was
-# left by a run that was killed before its cleanup: delete it.
+# left by a run that was killed before its cleanup: delete it. A backend's
+# own leftovers of such runs go first (the xcode backend: the DerivedData
+# Xcode made for their scratch copies, which is not inside them).
+if declare -F backend_sweep >/dev/null; then backend_sweep; fi
 for old in "$SHIP_HOME"/run-*; do
   [ -e "$old" ] || continue
   echo "ship: deleting $old, left by a ship that was killed"
@@ -524,7 +527,11 @@ elif [ "$MODE" = prepare-only ]; then
 else
   stage tests "${SHIP_TEST_CMD[*]}"
   make_src
-  ( cd "$SRC" && logged tests "${SHIP_TEST_CMD[@]}" ) || die "the tests failed (${SHIP_TEST_CMD[*]})"
+  # The toolkit's bin/test.sh keeps its log and result bundle (kept after a
+  # failure) in TEST_OUTPUT_DIR when set, else in $TMPDIR: here, the scratch
+  # folder, so they go with it.
+  ( cd "$SRC" && export TEST_OUTPUT_DIR="$WORK/test-output" && logged tests "${SHIP_TEST_CMD[@]}" ) \
+    || die "the tests failed (${SHIP_TEST_CMD[*]})"
   # Tests may touch tracked files (an import rewriting a resource); the build
   # is made from the commit as it is.
   # Files the tests wrote (ignored ones too) would otherwise be exported.

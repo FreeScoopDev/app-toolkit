@@ -38,7 +38,7 @@ GODOT_KEYS = {"preset", "exportName", "minIOS", "prepare", "editorPlugins", "req
               "packForbidden", "iap"}
 IAP_KEYS = {"shopFile", "build", "presetOptions", "requiredInProject", "marker"}
 XCODE_KEYS = {"project", "workspace", "scheme", "appTarget", "versionFile", "versionKey", "buildKey", "preflight"}
-XCODE_PREFLIGHT_KEYS = {"command", "ifExists"}
+XCODE_PREFLIGHT_KEYS = {"command", "ifExists", "requiredIfChanged"}
 # The only {words} a preflight command may hold; bin/ship.sh replaces them.
 XCODE_TOKENS = {"{commit}", "{toolkit}"}
 # Files only GUT ships with; game code and project settings may name
@@ -227,6 +227,7 @@ def xcode_config(cfg, ship):
     for i, item in enumerate(raw):
         where = f"ship.xcode.preflight[{i}]"
         cond = ""
+        req = []
         if isinstance(item, dict):
             _unknown(item, XCODE_PREFLIGHT_KEYS, where)
             cmd = item.get("command")
@@ -235,17 +236,99 @@ def xcode_config(cfg, ship):
                 if not isinstance(c, str) or not c:
                     raise Fail(f"app.json: {where}.ifExists must be a path inside the repo")
                 cond = _relpath(c, "preflight[].ifExists")
+            if "requiredIfChanged" in item:
+                if not cond:
+                    raise Fail(f"app.json: {where}.requiredIfChanged needs ifExists (it says when the missing "
+                               "file is an error instead of a skip)")
+                req = item["requiredIfChanged"]
+                if not isinstance(req, list) or not req or not all(isinstance(g, str) and g for g in req):
+                    raise Fail(f"app.json: {where}.requiredIfChanged must be a non-empty list of path globs")
+                for g in req:
+                    if (not re.fullmatch(r"[A-Za-z0-9 _.+/*?\[\]!-]+", g) or g.startswith("/")
+                            or ".." in g.split("/")):
+                        raise Fail(f"app.json: {where}.requiredIfChanged: {g!r} must be a path glob inside the repo")
         else:
             cmd = item
         if not isinstance(cmd, list) or not cmd or not all(isinstance(a, str) and a for a in cmd):
             raise Fail(f"app.json: {where} must be a command (a list of strings) or "
-                       '{"command": [...], "ifExists": "<path>"}')
+                       '{"command": [...], "ifExists": "<path>", "requiredIfChanged": ["<glob>", ...]}')
         for a in cmd:
             for tok in re.findall(r"\{[A-Za-z_]+\}", a):
                 if tok not in XCODE_TOKENS:
                     raise Fail(f"app.json: {where} uses {tok}; only {', '.join(sorted(XCODE_TOKENS))} are replaced")
-        out += [shell_array(f"SHIP_XC_PREFLIGHT_{i}", cmd), f"SHIP_XC_PREFLIGHT_IF_{i}={q(cond)}"]
+        out += [shell_array(f"SHIP_XC_PREFLIGHT_{i}", cmd), f"SHIP_XC_PREFLIGHT_IF_{i}={q(cond)}",
+                shell_array(f"SHIP_XC_PREFLIGHT_REQ_{i}", req)]
     return out
+
+
+# --- requiredIfChanged: files changed since the last release -------------------
+# A preflight command with ifExists is skipped when its file is not in the
+# commit; requiredIfChanged turns that skip into a failure when files matching
+# its globs changed since the previous release (the newest v* tag that is an
+# ancestor of HEAD, not counting a tag on HEAD itself). With no such tag every
+# matching file counts as changed.
+
+def glob_regex(pattern):
+    """A path glob as a regex: * and ? never cross "/", ** crosses any number
+    of folders ("a/**/b" matches a/b and a/x/y/b; "a/**" everything under a)."""
+    out, i, n = [], 0, len(pattern)
+    while i < n:
+        if pattern.startswith("**/", i):
+            out.append(r"(?:[^/]+/)*")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(r".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append(r"[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append(r"[^/]")
+            i += 1
+        elif pattern[i] == "[":
+            j = pattern.find("]", i + 1)
+            if j < 0:
+                raise Fail(f"requiredIfChanged: {pattern!r} has a [ with no ]", 2)
+            body = pattern[i + 1:j]
+            # app.json allows only letters, digits, and " _.+/!-" in a glob.
+            out.append("[" + ("^" + body[1:] if body.startswith("!") else body) + "]")
+            i = j + 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out))
+
+
+def _git(repo, *args):
+    r = subprocess.run(["git", "-C", repo, "--no-optional-locks", "-c", "core.quotePath=false", *args],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        last = (r.stderr or "").strip().splitlines()[-1:] or ["no message"]
+        raise Fail(f"git {' '.join(args[:2])} failed in {repo}: {last[0]}", 1)
+    return r.stdout
+
+
+def cmd_changed_since_release(repo, sha, globs):
+    """Prints CHG_BASE (the previous release tag, or empty when there is
+    none) and CHG_COUNT (how many files matching globs differ between it and
+    sha; with no tag, how many matching files sha holds, all counted as
+    changed)."""
+    if not globs:
+        raise Fail("changed-since-release: no globs given")
+    regexes = [glob_regex(g) for g in globs]
+    head = _git(repo, "rev-parse", f"{sha}^{{commit}}").strip()
+    base = ""
+    for tag in _git(repo, "tag", "--merged", head, "--list", "v*", "--sort=-v:refname").split():
+        if _git(repo, "rev-parse", f"{tag}^{{commit}}").strip() != head:
+            base = tag
+            break
+    if base:
+        files = _git(repo, "diff", "--name-only", "--no-renames", base, head).splitlines()
+    else:
+        files = _git(repo, "ls-tree", "-r", "--name-only", head).splitlines()
+    count = sum(1 for f in files if f and any(r.fullmatch(f) for r in regexes))
+    print(f"CHG_BASE={q(base)}")
+    print(f"CHG_COUNT={count}")
 
 
 # --- Xcode projects ----------------------------------------------------------
@@ -356,8 +439,9 @@ def parse_openstep(text):
 
 def parse_xcconfig(path, seen=None):
     """{KEY: value} from an .xcconfig, #include files read in place (later
-    lines win). A conditional setting is kept under its full name
-    (KEY[sdk=...]), so the caller can refuse it."""
+    lines win; a later $(inherited) is the earlier value). A conditional
+    setting is kept under its full name (KEY[sdk=...]), so the caller can
+    refuse it."""
     seen = seen or set()
     real = os.path.realpath(path)
     if real in seen:
@@ -380,7 +464,13 @@ def parse_xcconfig(path, seen=None):
             continue
         m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])*)\s*=\s*(.*)", s)
         if m:
-            out[m.group(1)] = m.group(2).strip()
+            key, v = m.group(1), m.group(2).strip()
+            # As Xcode does: $(inherited) in a later line of an .xcconfig is
+            # the value an earlier line or #include set for the same key.
+            # With none earlier it stays, and means the next level up.
+            if key in out:
+                v = v.replace("$(inherited)", out[key]).replace("${inherited}", out[key])
+            out[key] = v
     return out
 
 
@@ -715,11 +805,9 @@ def cmd_xcode_ipa(ipa, version, build):
     print(f"IPA_EMBEDDED={q(' '.join(embedded))}")
 
 
-def cmd_derived_data_under(dd_root, prefix):
-    """The DerivedData folders Xcode made for a project inside prefix (each
-    folder's info.plist names its WorkspacePath): the test run's build of
-    the scratch copy, which bin/ship.sh deletes with the copy."""
-    base = os.path.realpath(prefix) + os.sep
+def _derived_data(dd_root, keep):
+    """The DerivedData folders in dd_root whose info.plist names a
+    WorkspacePath (made real) that keep(path) accepts."""
     try:
         entries = sorted(os.listdir(dd_root))
     except OSError:
@@ -731,8 +819,25 @@ def cmd_derived_data_under(dd_root, prefix):
                 ws = plistlib.load(f).get("WorkspacePath", "")
         except (OSError, plistlib.InvalidFileException, ValueError, AttributeError):
             continue
-        if isinstance(ws, str) and ws and (os.path.realpath(ws) + os.sep).startswith(base):
+        if isinstance(ws, str) and ws and keep(os.path.realpath(ws)):
             print(os.path.join(dd_root, name))
+
+
+def cmd_derived_data_under(dd_root, prefix):
+    """The DerivedData folders Xcode made for a project inside prefix: the
+    test run's build of the scratch copy, which bin/ship.sh deletes with the
+    copy."""
+    base = os.path.realpath(prefix) + os.sep
+    _derived_data(dd_root, lambda ws: (ws + os.sep).startswith(base))
+
+
+def cmd_derived_data_stale(dd_root, ship_home):
+    """The DerivedData folders Xcode made for a project inside a scratch
+    folder (ship_home/run-*/) of an earlier ship: bin/ship.sh holds the
+    lock when it asks, so each was left by a run that was killed before its
+    cleanup. Only those: nothing else in DerivedData is ever named."""
+    base = os.path.realpath(ship_home) + os.sep
+    _derived_data(dd_root, lambda ws: ws.startswith(base) and re.match(r"run-[^/]+/", ws[len(base):]) is not None)
 
 
 # --- Godot source files ----------------------------------------------------
@@ -1392,11 +1497,44 @@ def cmd_archive(kind, container, scheme, archive, derived):
     return _signed_xcodebuild(argv, "archive", archive)
 
 
+# What xcodebuild prints when signing in or signing failed, as opposed to a
+# build failure (a compile error, a failing script phase): only these send an
+# archive that failed with the App Store Connect key on to the Xcode account.
+# From xcodebuild's own wording: cloud-managed signing refused for the key
+# ("Cloud signing permission error"), no certificate or profile it may use,
+# no account in Xcode, a target with no team, and the key itself refused
+# (an authentication failure, HTTP 401 or 403). Matched case-insensitively,
+# only on lines that say "error" (so a source line Swift quotes under a
+# compile error cannot pass for one).
+SIGNING_FAILURE_PATTERNS = (
+    r"cloud signing permission",
+    r"no signing certificate",
+    r"no profiles? for",
+    r"requires a provisioning profile",
+    r"provisioning profile .*(?:doesn't|does not|isn't|is not|has expired)",
+    r"no accounts:",
+    r"no account for team",
+    r"signing for .* requires a development team",
+    r"failed to authenticate",
+    r"authentication (?:failed|failure|error|credentials|key)",
+    r"\bunauthori[sz]ed\b",
+    r"\bforbidden\b",
+    r"(?:status|code|http)[ :=]*40[13]\b",
+)
+SIGNING_FAILURE = re.compile("|".join(SIGNING_FAILURE_PATTERNS), re.I)
+# How many of a failed run's "error:" lines are repeated at the end of its
+# output (where ship.sh's last lines of the log will show them).
+ERROR_LINES_SHOWN = 20
+
+
 def _signed_xcodebuild(base, label, out):
     """Runs base (an xcodebuild command with -allowProvisioningUpdates)
     signed in with the App Store Connect key, then, if that fails, again
-    with the Xcode account after deleting out. label names the step in the
-    printed lines ("export", "archive")."""
+    with the Xcode account after deleting out. The archive is tried again
+    only when the key attempt failed at signing (SIGNING_FAILURE_PATTERNS):
+    a compile error fails once, with its error lines. The export (cheap, and
+    its failures are almost always sign-in) is tried again on any failure.
+    label names the step in the printed lines ("export", "archive")."""
     secrets = []
     try:
         creds = signing_credentials()
@@ -1415,34 +1553,64 @@ def _signed_xcodebuild(base, label, out):
                        "-authenticationKeyID", creds["key_id"],
                        "-authenticationKeyIssuerID", creds["issuer_id"]]
         print(f"    {label}: signing in with the App Store Connect key")
-    code, key_error = _run_export(argv, secrets)
-    if code != 0 and creds:
-        # A key without cloud-signing access (anything below Admin) is refused
-        # here; the Xcode account may still be able to sign.
-        print(f"    {label}: the key could not sign; trying the Xcode account")
-        shutil.rmtree(out, ignore_errors=True)
-        code, _ = _run_export(base, secrets)
-        if code != 0 and key_error:
-            # Last, so it is in the lines ship.sh shows on failure.
-            print(f"    {label}: both sign-ins failed; the key attempt said: " + key_error)
+    code, key_run = _run_xcodebuild(argv, secrets)
+    if code == 0:
+        return 0
+    if not creds:
+        _show_errors(label, key_run)
+        return code
+    if label == "archive" and not _signing_failed(key_run["text"]):
+        print(f"    {label}: failed with the App Store Connect key, and not at signing; "
+              "not trying the Xcode account")
+        _show_errors(label, key_run)
+        return code
+    # A key without cloud-signing access (anything below Admin) is refused
+    # here; the Xcode account may still be able to sign.
+    print(f"    {label}: the key could not sign; trying the Xcode account")
+    shutil.rmtree(out, ignore_errors=True)
+    code, account_run = _run_xcodebuild(base, secrets)
+    if code != 0:
+        _show_errors(label, account_run)
+        # Last, so it is in the lines ship.sh shows on failure.
+        print(f"    {label}: both sign-ins failed; the key attempt said: " + key_run["last"])
     return code
 
 
-def _run_export(argv, secrets):
+def _signing_failed(text):
+    return any(SIGNING_FAILURE.search(line) for line in text.splitlines() if "error" in line.lower())
+
+
+def _show_errors(label, run):
+    """Repeats a failed run's "error:" lines (from its whole output, which
+    ship.sh shows only the end of) at the end."""
+    errors = list(dict.fromkeys(run["errors"]))
+    if not errors:
+        return
+    print(f"    {label}: the error lines in xcodebuild's output ({len(errors)}):")
+    for line in errors[:ERROR_LINES_SHOWN]:
+        print("    | " + line)
+    if len(errors) > ERROR_LINES_SHOWN:
+        print(f"    | ... and {len(errors) - ERROR_LINES_SHOWN} more in the log")
+
+
+def _run_xcodebuild(argv, secrets):
     """Runs xcodebuild, prints its scrubbed output, and returns (exit code,
-    its last "error:" line, scrubbed, or "")."""
+    {"text": the scrubbed output, "errors": its "error:" lines, "last": its
+    last "error:" line, else its last line})."""
     try:
         r = subprocess.run(argv, capture_output=True, text=True)
     except OSError as e:
         raise Fail(scrub(f"could not run xcodebuild: {e}", secrets), 1)
-    last_error = last_line = ""
-    for line in scrub((r.stdout or "") + (r.stderr or ""), secrets).splitlines():
+    text = scrub((r.stdout or "") + (r.stderr or ""), secrets)
+    errors, last_line = [], ""
+    for line in text.splitlines():
         if line.strip():
             print("    " + line)
             last_line = line.strip()
             if "error:" in line:
-                last_error = line.strip()
-    return (0 if r.returncode == 0 else 1), (last_error or last_line)
+                errors.append(line.strip())
+    return (0 if r.returncode == 0 else 1), {"text": text, "errors": errors,
+                                              "last": errors[-1] if errors else last_line}
 
 
 def main(argv):
@@ -1479,6 +1647,7 @@ def main(argv):
         "xcode-check": (5, lambda: cmd_xcode_check(*args)),
         "xcode-ipa": (3, lambda: cmd_xcode_ipa(*args)),
         "derived-data-under": (2, lambda: cmd_derived_data_under(*args)),
+        "derived-data-stale": (2, lambda: cmd_derived_data_stale(*args)),
         "sha256": (1, lambda: print(sha256(args[0]))),
     }
     if cmd == "godot-patch":
@@ -1497,6 +1666,10 @@ def main(argv):
         return cmd_godot_patch(args[0], args[1], plugins, options) or 0
     if cmd == "manifest-write":
         return cmd_manifest_write(args[0], args[1:]) or 0
+    if cmd == "changed-since-release":
+        if len(args) < 3:
+            raise Fail("usage: ship.py changed-since-release <repo> <sha> <glob>...")
+        return cmd_changed_since_release(args[0], args[1], args[2:]) or 0
     if cmd == "marker-write":
         if not args:
             raise Fail("usage: ship.py marker-write <path> key=value...")
