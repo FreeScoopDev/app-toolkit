@@ -8,11 +8,17 @@
 #                                           in a folder outside every repo
 #   ship.sh <repo> --upload-only <folder>   upload the .ipa a --no-upload run
 #                                           kept there; never rebuilds
+#   ship.sh <repo> --verify-only            for a build already uploaded (a
+#                                           verify timeout, or an upload error
+#                                           that still landed): verify, tag,
+#                                           report; never builds or uploads
 #
 # Stages, in order: preflight, tests, build, export, upload, verify, tag,
 # report. Each prints one line when it starts and one when it passes; the
 # first failure stops the run with one "ship: FAILED at <stage>: <reason>"
-# line and exit 1 (2 for a usage or app.json error).
+# line and exit 1 (2 for a usage or app.json error). A run that ends with
+# exit 0 before its last line (DONE) is a failure too: macOS's bash 3.2 can
+# abort a script that way, and the EXIT trap turns it into a FAILED line.
 #
 # Per-app values come from the "ship" section of <repo>/.claude/app.json
 # (lib/ship.py checks it). The build backend is chosen by ship.engine and
@@ -37,7 +43,7 @@ SHIP_HOME=${SHIP_HOME:-"$HOME/Library/Caches/app-toolkit/ship"}
 LOCK_DIR=${SHIP_LOCK_DIR:-"$HOME/Library/Caches/app-toolkit"}
 VERIFY_INTERVAL=${SHIP_VERIFY_INTERVAL:-60}
 
-usage() { echo "usage: ship.sh <repo> [--no-upload | --upload-only <kept folder>]" >&2; exit 2; }
+usage() { echo "usage: ship.sh <repo> [--no-upload | --upload-only <kept folder> | --verify-only]" >&2; exit 2; }
 
 # --- output ------------------------------------------------------------------
 STAGE=""
@@ -62,6 +68,8 @@ logged() {
 # shippy_out <cmd> [args]: lib/ship.py's output; a failure dies with its
 # one-line reason. Inside $(...) the die only ends the subshell, so callers
 # assign first (VAR=$(shippy_out ...)), which set -e stops on, then eval.
+# Every array that may be empty is expanded as ${a[@]+"${a[@]}"} (bash 3.2
+# and set -u; lib/ship-godot.sh says more).
 shippy_out() {
   local out err code=0
   err=$(mktemp "$WORK/err.XXXXXX")
@@ -74,6 +82,27 @@ shippy_out() {
   printf '%s\n' "$out"
 }
 
+# --- cleanup ---------------------------------------------------------------------
+# Runs on every exit. bash 3.2 (macOS's /bin/bash) aborts on an unbound
+# variable and the trap then sees status 0, so exit 0 counts as success only
+# when the run reached its end and set DONE.
+LOCKED=no
+WORK=""
+DONE=no
+cleanup() {
+  local code=$?
+  trap - EXIT
+  if [ $code -eq 0 ] && [ "$DONE" != yes ]; then
+    echo "ship: FAILED at ${STAGE:-setup}: the run stopped early with no reason given (a bug in ship.sh or its backend)" >&2
+    code=1
+  fi
+  [ -n "$WORK" ] && rm -rf -- "$WORK"
+  [ "$LOCKED" = yes ] && rm -rf -- "$LOCK"
+  exit $code
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
 # --- arguments -----------------------------------------------------------------
 [ $# -ge 1 ] || usage
 REPO_ARG=$1; shift
@@ -83,6 +112,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --no-upload) [ "$MODE" = full ] || usage; MODE=no-upload; shift ;;
     --upload-only) [ "$MODE" = full ] && [ $# -ge 2 ] || usage; MODE=upload-only; KEPT=$2; shift 2 ;;
+    --verify-only) [ "$MODE" = full ] || usage; MODE=verify-only; shift ;;
     *) usage ;;
   esac
 done
@@ -93,6 +123,8 @@ if [ "$MODE" = upload-only ]; then
   [ -d "$KEPT" ] || usage_die "$KEPT is not a folder"
   KEPT=$(cd "$KEPT" && pwd)
 fi
+# The command that finishes a run whose build reached App Store Connect.
+VERIFY_CMD=$(printf '%q ' "$TOOLKIT/bin/ship.sh" "$REPO" --verify-only); VERIFY_CMD=${VERIFY_CMD% }
 
 CONFIG_ERR=$(mktemp "${TMPDIR:-/tmp}/ship-config.XXXXXX")
 if ! CONFIG=$("${SHIPPY[@]}" config "$REPO" 2>"$CONFIG_ERR"); then
@@ -111,17 +143,6 @@ source "$BACKEND"
 # atomic; the lock holds the owner's pid, and a lock whose pid is gone was
 # left by a killed run and is taken over.
 LOCK="$LOCK_DIR/ship.lock"
-LOCKED=no
-WORK=""
-cleanup() {
-  local code=$?
-  trap - EXIT
-  [ -n "$WORK" ] && rm -rf -- "$WORK"
-  [ "$LOCKED" = yes ] && rm -rf -- "$LOCK"
-  exit $code
-}
-trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
 mkdir -p "$LOCK_DIR"
 if ! mkdir "$LOCK" 2>/dev/null; then
   OWNER=$(cat "$LOCK/pid" 2>/dev/null || true)
@@ -181,7 +202,22 @@ fi
 ASC_OUT=$(python3 "$ASC" builds "$SHIP_BUNDLE_ID" --limit 200 2>"$WORK/asc.err") \
   || die "could not list App Store Connect builds: $(tail -n 1 "$WORK/asc.err")"
 HIGHEST=$(shippy_out asc-highest <<<"$ASC_OUT")
+# A kept --no-upload build at or below App Store Connect's highest can never
+# be uploaded: delete it. (The one an --upload-only run names is left for the
+# check below to refuse.)
 if [ -n "$HIGHEST" ]; then
+  STALE=$(shippy_out kept-stale "$SHIP_HOME" "$SHIP_APP" "$HIGHEST")
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [ "$MODE" = upload-only ] && [ "$d" = "$KEPT" ] && continue
+    echo "ship: deleting the kept build $d (not above $HIGHEST, App Store Connect's highest)"
+    rm -rf -- "$d"
+  done <<<"$STALE"
+fi
+if [ "$MODE" = verify-only ]; then
+  # The build went up in an earlier run: it must be there, not above it.
+  shippy_out asc-listed "$SRC_BUILD" <<<"$ASC_OUT" >/dev/null
+elif [ -n "$HIGHEST" ]; then
   "${SHIPPY[@]}" build-gt "$SRC_BUILD" "$HIGHEST" \
     || die "build $SRC_BUILD is not higher than $HIGHEST, the highest App Store Connect holds; bump it in the release PR"
 fi
@@ -194,6 +230,10 @@ if [ "$MODE" = upload-only ]; then
   skipped export "uploading the .ipa kept in $KEPT"
   IPA_DIR=$KEPT
   IPA_NAME=$KEPT_IPA
+elif [ "$MODE" = verify-only ]; then
+  skipped tests "--verify-only: build $SRC_BUILD is already in App Store Connect"
+  skipped build "--verify-only"
+  skipped export "--verify-only"
 else
   stage tests "${SHIP_TEST_CMD[*]}"
   # A private copy of the commit, so nothing uncommitted can ride along and
@@ -204,8 +244,10 @@ else
   ( cd "$SRC" && logged tests "${SHIP_TEST_CMD[@]}" ) || die "the tests failed (${SHIP_TEST_CMD[*]})"
   # Tests may touch tracked files (an import rewriting a resource); the build
   # is made from the commit as it is.
+  # Files the tests wrote (ignored ones too) would otherwise be exported.
   git -C "$SRC" checkout -q -f --detach "$SHA"
-  [ -z "$(git -C "$SRC" status --porcelain --untracked-files=no)" ] || die "the build copy does not match ${SHA:0:7} after the tests"
+  git -C "$SRC" clean -q -ffdx
+  [ -z "$(git -C "$SRC" status --porcelain --ignored)" ] || die "the build copy does not match ${SHA:0:7} after the tests"
   passed
 
   stage build "$SHIP_ENGINE"
@@ -259,8 +301,10 @@ PLIST
   passed "$IPA_DIR/$IPA_NAME"
 fi
 
-SIZE=$(wc -c <"$IPA_DIR/$IPA_NAME" | tr -d ' ')
 size_mb() { awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1000000 }'; }
+if [ "$MODE" != verify-only ]; then
+  SIZE=$(wc -c <"$IPA_DIR/$IPA_NAME" | tr -d ' ')
+fi
 
 if [ "$MODE" = no-upload ]; then
   skipped upload "--no-upload"
@@ -268,16 +312,22 @@ if [ "$MODE" = no-upload ]; then
   skipped tag "--no-upload: tagged when this build is uploaded"
   echo "ship: report: $SHIP_APP $SRC_VERSION ($SRC_BUILD), commit ${SHA:0:7}, .ipa $(size_mb "$SIZE"), NOT uploaded"
   echo "ship: report: kept $IPA_DIR/$IPA_NAME; upload it with: ship.sh $REPO --upload-only $IPA_DIR"
+  DONE=yes
   exit 0
 fi
 
 # --- upload ------------------------------------------------------------------------------
-stage upload "altool, App Store Connect API key"
-# The bytes about to go are the bytes that were built: sha256 against the manifest.
-KEPT_VARS=$(shippy_out manifest-read "$IPA_DIR"); eval "$KEPT_VARS"
-[ "$KEPT_COMMIT" = "$SHA" ] && [ "$KEPT_BUILD" = "$SRC_BUILD" ] || die "the .ipa's manifest does not match this commit and build"
-"${SHIPPY[@]}" upload "$IPA_DIR/$IPA_NAME" || die "the upload failed (altool's output above)"
-passed "sha256 ${KEPT_SHA256:0:12}"
+if [ "$MODE" = verify-only ]; then
+  skipped upload "--verify-only: App Store Connect lists build $SRC_BUILD"
+else
+  stage upload "altool, App Store Connect API key"
+  # The bytes about to go are the bytes that were built: sha256 against the manifest.
+  KEPT_VARS=$(shippy_out manifest-read "$IPA_DIR"); eval "$KEPT_VARS"
+  [ "$KEPT_COMMIT" = "$SHA" ] && [ "$KEPT_BUILD" = "$SRC_BUILD" ] || die "the .ipa's manifest does not match this commit and build"
+  "${SHIPPY[@]}" upload "$IPA_DIR/$IPA_NAME" \
+    || die "the upload failed (altool's output above). If App Store Connect lists build $SRC_BUILD anyway, run next: $VERIFY_CMD"
+  passed "sha256 ${KEPT_SHA256:0:12}"
+fi
 
 # --- verify --------------------------------------------------------------------------------
 TIMEOUT=${SHIP_VERIFY_TIMEOUT_SECONDS:-$((SHIP_VERIFY_TIMEOUT_MINUTES * 60))}
@@ -293,7 +343,7 @@ while :; do
   [ "$LAST" = VALID ] && break
   case "$LAST" in FAILED | INVALID) die "App Store Connect processed build $SRC_BUILD as $LAST (Apple's email says why)" ;; esac
   [ $((SECONDS - START)) -lt "$TIMEOUT" ] \
-    || die "build $SRC_BUILD not VALID after $((SECONDS - START)) s; last state seen: $LAST. It was uploaded: check App Store Connect before shipping again"
+    || die "build $SRC_BUILD not VALID after $((SECONDS - START)) s; last state seen: $LAST. It was uploaded: do not ship it again; run next: $VERIFY_CMD"
   sleep "$VERIFY_INTERVAL"
 done
 passed "build $SRC_BUILD is VALID"
@@ -321,8 +371,19 @@ g fetch -q origin "+refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null || echo "ship: no
 passed "$NOTE"
 
 # --- report --------------------------------------------------------------------------------------
-echo "ship: report: $SHIP_APP $SRC_VERSION ($SRC_BUILD), commit ${SHA:0:7}, .ipa $(size_mb "$SIZE"), uploaded and VALID, tagged $TAG"
+if [ "$MODE" = verify-only ]; then
+  echo "ship: report: $SHIP_APP $SRC_VERSION ($SRC_BUILD), commit ${SHA:0:7}, uploaded earlier, VALID, tagged $TAG (--verify-only)"
+else
+  echo "ship: report: $SHIP_APP $SRC_VERSION ($SRC_BUILD), commit ${SHA:0:7}, .ipa $(size_mb "$SIZE"), uploaded and VALID, tagged $TAG"
+fi
 if [ "$MODE" = upload-only ]; then
   rm -rf -- "$KEPT"
   echo "ship: report: deleted the kept build in $KEPT"
 fi
+# A kept build of this version and build has nothing left to do.
+KEPT_SAME="$SHIP_HOME/$SHIP_APP-$SRC_VERSION-$SRC_BUILD"
+if [ "$MODE" = verify-only ] && [ -e "$KEPT_SAME" ]; then
+  rm -rf -- "$KEPT_SAME"
+  echo "ship: report: deleted the kept build in $KEPT_SAME"
+fi
+DONE=yes

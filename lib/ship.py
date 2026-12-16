@@ -450,6 +450,37 @@ def cmd_asc_state(build):
     print(states[0] if states else "NOT_LISTED")
 
 
+def cmd_asc_listed(build):
+    """0 when the table lists exactly this build number once (--verify-only)."""
+    n = sum(1 for b, _ in asc_rows(sys.stdin.read()) if b == build)
+    if n == 0:
+        raise Fail(f"App Store Connect does not list build {build}; --verify-only is for a build "
+                   "that was already uploaded", 1)
+    if n > 1:
+        raise Fail(f"App Store Connect lists build {build} {n} times; --verify-only needs it listed once", 1)
+
+
+def cmd_kept_stale(home, app, highest):
+    """The kept --no-upload folders of this app whose build is at or below
+    App Store Connect's highest: they can never be uploaded. A folder with no
+    readable ship.json is left alone."""
+    top = version_tuple(highest)
+    for d in sorted(Path(home).iterdir()):
+        if not d.is_dir() or d.name.startswith("run-"):
+            continue
+        try:
+            data = json.loads((d / MANIFEST).read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        build = data.get("build")
+        if data.get("app") != app or not isinstance(build, str) or not re.fullmatch(r"\d+(\.\d+)*", build):
+            continue
+        if version_tuple(build) <= top:
+            print(d)
+
+
 # --- upload ------------------------------------------------------------------
 
 def credentials():
@@ -519,6 +550,8 @@ def main(argv):
         "manifest-read": (1, lambda: cmd_manifest_read(*args)),
         "asc-highest": (0, cmd_asc_highest),
         "asc-state": (1, lambda: cmd_asc_state(*args)),
+        "asc-listed": (1, lambda: cmd_asc_listed(*args)),
+        "kept-stale": (3, lambda: cmd_kept_stale(*args)),
         "creds-check": (0, cmd_creds_check),
         "upload": (1, lambda: cmd_upload(*args)),
         "sha256": (1, lambda: print(sha256(args[0]))),

@@ -17,6 +17,11 @@
 
 GODOT=${GODOT:-godot}
 
+# macOS runs this with bash 3.2, where "${a[@]}" on an empty array is an
+# unbound-variable abort under set -u: every array that may be empty is
+# expanded as ${a[@]+"${a[@]}"}. (The SHIP_PREPARE_* and SHIP_IAP_BUILD_*
+# commands are never empty: lib/ship.py config refuses an empty one.)
+
 backend_source() {
   shippy_out godot-source "$1" "$SHIP_GODOT_PRESET"
 }
@@ -57,11 +62,11 @@ backend_build() {
       eval "cmd=(\"\${SHIP_IAP_BUILD_$i[@]}\")"
       ( cd "$SRC" && logged build "${cmd[@]}" ) || die "the shop is on but the purchase plugin could not be built (${cmd[*]})"
     done
-    for n in "${SHIP_IAP_OPTIONS[@]}"; do opts+=(--option "$n"); done
+    for n in ${SHIP_IAP_OPTIONS[@]+"${SHIP_IAP_OPTIONS[@]}"}; do opts+=(--option "$n"); done
   fi
-  for n in "${SHIP_EDITOR_PLUGINS[@]}"; do opts+=(--plugin "$n"); done
+  for n in ${SHIP_EDITOR_PLUGINS[@]+"${SHIP_EDITOR_PLUGINS[@]}"}; do opts+=(--plugin "$n"); done
   # Changes only the scratch copy: the repo is never edited.
-  [ ${#opts[@]} -eq 0 ] || shippy_out godot-patch "$SRC" "$SHIP_GODOT_PRESET" "${opts[@]}" >/dev/null
+  [ ${#opts[@]} -eq 0 ] || shippy_out godot-patch "$SRC" "$SHIP_GODOT_PRESET" ${opts[@]+"${opts[@]}"} >/dev/null
   echo "ship: build: in-app purchase plugin: $([ "$iap" = yes ] && echo included || echo 'not included')"
 
   # 3. Export the Xcode project with the release engine.
@@ -75,11 +80,11 @@ backend_build() {
   # 4. Check what was exported before spending time on an archive.
   grep -q "MARKETING_VERSION = $SRC_VERSION;" "$pbx" || die "the Xcode project's MARKETING_VERSION isn't $SRC_VERSION"
   grep -q "CURRENT_PROJECT_VERSION = $SRC_BUILD;" "$pbx" || die "the Xcode project's CURRENT_PROJECT_VERSION isn't $SRC_BUILD"
-  for n in "${SHIP_REQUIRED_IN_PROJECT[@]}"; do
+  for n in ${SHIP_REQUIRED_IN_PROJECT[@]+"${SHIP_REQUIRED_IN_PROJECT[@]}"}; do
     grep -q -- "$n" "$pbx" || die "$n missing from the Xcode project"
   done
   if [ "$iap" = yes ]; then
-    for n in "${SHIP_IAP_REQUIRED[@]}"; do
+    for n in ${SHIP_IAP_REQUIRED[@]+"${SHIP_IAP_REQUIRED[@]}"}; do
       grep -q -- "$n" "$pbx" || die "$n missing from the Xcode project (the shop is on)"
     done
     # The plugin is built for the minimum iOS; the project must not allow less.
@@ -104,7 +109,7 @@ backend_build() {
   [ $code -eq 0 ] || die "the 1024 icon cannot be read"
   local pck="$xc/$name.pck"
   [ -f "$pck" ] || die "the export made no $name.pck"
-  for n in "${SHIP_PACK_FORBIDDEN[@]}"; do
+  for n in ${SHIP_PACK_FORBIDDEN[@]+"${SHIP_PACK_FORBIDDEN[@]}"}; do
     if grep -a -q -F -- "$n" "$pck"; then
       die "the pack contains test code ($n); check exclude_filter in export_presets.cfg"
     fi

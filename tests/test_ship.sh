@@ -6,8 +6,14 @@
 # upload, and the happy paths must upload exactly the file that was built.
 # No real Godot, Xcode, App Store Connect or credentials are ever touched:
 # HOME and the ASC_* variables point into a temp folder.
+#
+# On macOS bin/ship.sh runs under /bin/bash (3.2, the one Joe's Mac runs it
+# with), whatever bash is first on PATH; CI's Linux bash 5 does not have 3.2's
+# empty-array abort, so the DONE-flag case below covers that path on any bash.
 set -euo pipefail
 K="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SHIP_BASH=bash
+if [ "$(uname)" = Darwin ] && [ -x /bin/bash ]; then SHIP_BASH=/bin/bash; fi
 T="$(mktemp -d)"
 cleanup_t() { [ -n "${LIVE_PID:-}" ] && kill "$LIVE_PID" 2>/dev/null; rm -rf -- "${T:?}"; }
 trap cleanup_t EXIT
@@ -43,6 +49,9 @@ if "--import" in args:
     sys.exit(0)
 if "--export-release" not in args:
     sys.exit("fake godot: unexpected " + " ".join(args))
+# What the export was given: every file in the build copy, .git aside.
+seen = sorted(os.path.relpath(os.path.join(d, f)) for d, ds, fs in os.walk(".") if ".git" not in d.split(os.sep) for f in fs)
+open(os.environ["FAKE_LOG"], "a").write("godot-input " + " ".join(seen) + "\n")
 if brk == "export-fail":
     sys.exit("ERROR: export failed")
 target = args[args.index("--export-release") + 2]
@@ -251,10 +260,13 @@ application/min_ios_version="15.0"
 EOF
 echo '{"enabled": false}' >"$A/data/shop.json"
 echo "# changelog.d" >"$A/changelog.d/README.md"
+echo ".godot/" >"$A/.gitignore"
 cat >"$A/scripts/test.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "tests $* in $(pwd)" >>"$FAKE_LOG"
 echo "tracked file touched by an import" >>project.godot
+echo "written by the tests" >untracked-from-tests.txt
+mkdir -p .godot && echo cache >.godot/imported-by-tests
 exit "${FAKE_TEST_EXIT:-0}"
 EOF
 cat >"$A/scripts/prepare.sh" <<'EOF'
@@ -289,7 +301,7 @@ ship() {
   CODE=0
   OUT=$(env HOME="$T/fakehome" PATH="$FB:$PATH" SHIP_ASC="$FB/asc.py" GODOT="$FB/godot" \
     SHIP_HOME="$T/shiphome" SHIP_LOCK_DIR="$T/lock" SHIP_VERIFY_INTERVAL=0.1 SHIP_VERIFY_TIMEOUT_SECONDS=1 \
-    "$K/bin/ship.sh" "$@" 2>&1) || CODE=$?
+    "$SHIP_BASH" "${SHIP_SCRIPT:-$K/bin/ship.sh}" "$@" 2>&1) || CODE=$?
   printf '%s\n' "$OUT" >>"$ALL_OUT"
 }
 uploads() { grep -c . "$FAKE_UPLOADS" || true; }
@@ -314,7 +326,7 @@ fails_before_upload() {
 change_release() { sed -i.bak "$2" "$A/$1" && rm -f "$A/$1.bak"; release "$3"; }
 
 # --- app.json and usage -----------------------------------------------------------------------
-code=0; out=$("$K/bin/ship.sh" 2>&1) || code=$?
+code=0; out=$("$SHIP_BASH" "$K/bin/ship.sh" 2>&1) || code=$?
 [[ $code -eq 2 ]] && grep -q usage <<<"$out" && ok "ship: usage error exits 2" || bad "ship: no args (exit $code): $out"
 mkdir -p "$T/noship/.claude"; git init -q "$T/noship"; echo '{"app": "X"}' >"$T/noship/.claude/app.json"
 ship "$T/noship"
@@ -425,6 +437,26 @@ ship "$A" --no-upload
 if [[ $CODE -eq 0 ]] && grep -q 'purchase plugin: included' <<<"$OUT" && grep -q '^build_iap' "$FAKE_LOG"; then ok "ship: shop on builds and links the purchase plugin"
 else bad "ship: shop on (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
 rm -rf "$T/shiphome"/ShipTest-*
+# The smallest config: requiredInProject [], no editorPlugins, an iap with no
+# presetOptions (this preset turns the plugin on itself). Under macOS's bash
+# 3.2 each empty array once aborted the run with exit 0, having built nothing.
+cp "$A/.claude/app.json" "$T/app.json.full"; cp "$A/export_presets.cfg" "$T/presets.full"
+python3 - "$A/.claude/app.json" <<'PY2'
+import json, sys
+cfg = json.load(open(sys.argv[1])); g = cfg["ship"]["godot"]
+del g["editorPlugins"]; g["requiredInProject"] = []; del g["iap"]["presetOptions"]
+json.dump(cfg, open(sys.argv[1], "w"), indent=2)
+PY2
+sed -i.bak 's/^application\/version="7"/plugins\/IOSInAppPurchase=true\napplication\/version="7"/' "$A/export_presets.cfg"; rm -f "$A/export_presets.cfg.bak"
+release "minimal ship config"
+X0=$(calls "xcodebuild archive")
+ship "$A" --no-upload
+if [[ $CODE -eq 0 && -f "$T/shiphome/ShipTest-1.2.0-7/ShipTest.ipa" && $(calls "xcodebuild archive") -eq $((X0 + 1)) ]] \
+   && grep -q '^ship: export: passed' <<<"$OUT" && grep -q 'purchase plugin: included' <<<"$OUT"; then
+  ok "ship: empty requiredInProject, editorPlugins and presetOptions still build ($SHIP_BASH)"
+else bad "ship: empty config arrays (exit $CODE, $SHIP_BASH): $(tail -n 5 <<<"$OUT")"; fi
+rm -rf "$T/shiphome"/ShipTest-*
+cp "$T/app.json.full" "$A/.claude/app.json"; cp "$T/presets.full" "$A/export_presets.cfg"
 echo '{"enabled": false}' >"$A/data/shop.json"; release "shop off"
 [[ -z "$(git -C "$A" status --porcelain)" ]] && grep -q 'res://addons/gut/plugin.cfg")$' "$A/project.godot" \
   && ! grep -q IOSInAppPurchase "$A/export_presets.cfg" && ok "ship: the repo itself is never edited (plugins are enabled in the scratch copy)" \
@@ -435,6 +467,35 @@ FAKE_XCB_BREAK=export-fail fails_before_upload "a failed -exportArchive stops th
 FAKE_XCB_BREAK=export-none fails_before_upload "an export with no .ipa stops the run" export "expected one .ipa from the export, found 0"
 FAKE_XCB_BREAK=ipa-bundle fails_before_upload "an .ipa with another bundle id stops the run" export "bundle id is com.example.other"
 FAKE_XCB_BREAK=ipa-build fails_before_upload "an .ipa with another build stops the run" export "the .ipa is 1.2.0 (1)"
+
+# --- a run that stops early with exit 0 is a failure ---------------------------------------------------------------
+# A copy of the toolkit whose backend exits 0 in the middle of the build, as
+# bash 3.2's unbound-variable abort does: on any bash, the run must end with a
+# FAILED line and exit 1, not report success.
+mkdir -p "$T/kit"; cp -R "$K/bin" "$K/lib" "$T/kit/"
+python3 - "$T/kit/lib/ship-godot.sh" <<'PY2'
+import sys
+p = sys.argv[1]; s = open(p).read()
+assert s.count("backend_build() {\n") == 1
+open(p, "w").write(s.replace("backend_build() {\n", "backend_build() {\n  exit 0\n"))
+PY2
+SHIP_SCRIPT="$T/kit/bin/ship.sh" fails_before_upload "a run that stops early with exit 0 ends FAILED, exit 1" build "stopped early with no reason given" --no-upload
+[[ -z "$(ls -A "$T/shiphome")" ]] && ok "ship: the early stop keeps nothing" || bad "ship: early stop left $(ls -A "$T/shiphome")"
+rm -rf "$T/kit"
+
+# --- kept builds App Store Connect has passed are deleted at startup ---------------------------------------------------
+# kept <folder> <app> <build>: a folder as a --no-upload run keeps it.
+kept() { mkdir -p "$T/shiphome/$1"; printf '{"app": "%s", "build": "%s"}\n' "$2" "$3" >"$T/shiphome/$1/ship.json"; }
+kept ShipTest-1.1.0-5 ShipTest 5; kept ShipTest-1.1.0-6 ShipTest 6; kept ShipTest-1.3.0-99 ShipTest 99
+kept Other-1.0-3 Other 3; mkdir -p "$T/shiphome/ShipTest-no-manifest"
+ship "$A" --no-upload
+if [[ $CODE -eq 0 && ! -e "$T/shiphome/ShipTest-1.1.0-5" && ! -e "$T/shiphome/ShipTest-1.1.0-6" && -d "$T/shiphome/ShipTest-1.3.0-99" \
+      && -d "$T/shiphome/Other-1.0-3" && -d "$T/shiphome/ShipTest-no-manifest" && -f "$T/shiphome/ShipTest-1.2.0-7/ShipTest.ipa" ]] \
+   && [[ $(grep -c '^ship: deleting the kept build .*(not above 6, App Store Connect' <<<"$OUT") -eq 2 ]] \
+   && grep -q "deleting the kept build $T/shiphome/ShipTest-1.1.0-5 " <<<"$OUT" && grep -q "deleting the kept build $T/shiphome/ShipTest-1.1.0-6 " <<<"$OUT"; then
+  ok "ship: deletes this app's kept builds at or below App Store Connect's highest, one line each, and nothing else"
+else bad "ship: stale kept builds (exit $CODE): $(ls -A "$T/shiphome"); $(grep deleting <<<"$OUT")"; fi
+rm -rf "$T/shiphome"/ShipTest-* "$T/shiphome"/Other-*
 
 # --- --no-upload, then --upload-only sends the same file -----------------------------------------------------------
 G0=$(calls godot); X0=$(calls xcodebuild)
@@ -447,6 +508,10 @@ for s in preflight tests build export; do
   grep -q "^ship: $s: started" <<<"$OUT" && grep -q "^ship: $s: passed" <<<"$OUT" || bad "ship --no-upload: no start and pass lines for $s"
 done
 [[ $(ls -A "$T/shiphome" | grep -c .) -eq 1 ]] && ok "ship --no-upload leaves only the kept build in the scratch home" || bad "ship --no-upload left: $(ls -A "$T/shiphome")"
+INPUT=$(grep '^godot-input ' "$FAKE_LOG" | tail -n 1)
+if grep -q ' project.godot' <<<"$INPUT" && ! grep -q -e 'untracked-from-tests.txt' -e 'imported-by-tests' <<<"$INPUT"; then
+  ok "ship: files the tests wrote (untracked or ignored) never reach the build"
+else bad "ship: the build saw files the tests wrote: $INPUT"; fi
 KEPT_SHA=$(python3 "$K/lib/ship.py" sha256 "$KEPT/ShipTest.ipa")
 grep -q "\"sha256\": \"$KEPT_SHA\"" "$KEPT/ship.json" && grep -q "\"commit\": \"$(git -C "$A" rev-parse HEAD)\"" "$KEPT/ship.json" \
   && ok "ship.json records the .ipa's sha256 and the commit" || bad "ship.json: $(cat "$KEPT/ship.json")"
@@ -458,6 +523,16 @@ cp "$T/ipa.orig" "$KEPT/ShipTest.ipa"
 # A kept build of another commit is refused.
 cp "$KEPT/ship.json" "$T/ship.json.orig"; sed -i.bak "s/\"commit\": \"[0-9a-f]*\"/\"commit\": \"$REL\"/" "$KEPT/ship.json"; rm -f "$KEPT/ship.json.bak"
 fails_before_upload "--upload-only refuses a build of another commit" preflight "was built from ${REL:0:7}" --upload-only "$KEPT"
+cp "$T/ship.json.orig" "$KEPT/ship.json"
+# A kept build whose manifest names another version, build, or bundle id is refused.
+for c in 'version|1.2.0|1.1.9|the kept .ipa is 1.1.9 (7), the source says 1.2.0 (7)' \
+         'build|7|70|the kept .ipa is 1.2.0 (70), the source says 1.2.0 (7)' \
+         'bundleId|com.example.shiptest|com.example.other|the kept .ipa is for com.example.other, not com.example.shiptest'; do
+  IFS='|' read -r key was now msg <<<"$c"
+  sed "s/\"$key\": \"$was\"/\"$key\": \"$now\"/" "$T/ship.json.orig" >"$KEPT/ship.json"
+  grep -q "\"$key\": \"$now\"" "$KEPT/ship.json" || bad "test setup: $key not changed in ship.json"
+  fails_before_upload "--upload-only refuses a kept build whose $key differs" preflight "$msg" --upload-only "$KEPT"
+done
 cp "$T/ship.json.orig" "$KEPT/ship.json"
 ship "$A" --upload-only "$KEPT"
 if [[ $CODE -eq 0 && $(uploads) -eq 1 && "$(cat "$FAKE_UPLOADS")" == "$KEPT_SHA" && $(calls godot) -eq $G1 && $(calls xcodebuild) -eq $X1 ]]; then
@@ -477,6 +552,7 @@ done
 
 # --- a full run: re-shipping the same version from a new commit moves the tag -------------------------------------------
 change_release export_presets.cfg 's/^application\/version="7"/application\/version="8"/' "Release 1.2.0 build 8"
+git -C "$T/origin.git" tag v0.9 "$REL"
 ship "$A"
 NEW=$(git -C "$A" rev-parse HEAD)
 if [[ $CODE -eq 0 && "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$NEW" ]] && grep -q "moving v1.2.0 from ${SHIPPED:0:7} to ${NEW:0:7}" <<<"$OUT"; then
@@ -484,10 +560,11 @@ if [[ $CODE -eq 0 && "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "
 else bad "ship: re-ship (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
 [[ $(uploads) -eq 2 ]] && ok "ship: a full run builds and uploads once" || bad "ship: full run uploads $(uploads)"
 [[ -z "$(ls -A "$T/shiphome")" && ! -e "$T/lock/ship.lock" ]] && ok "ship: a full run leaves no scratch build and no lock" || bad "ship: left $(ls -A "$T/shiphome" "$T/lock")"
-git -C "$T/origin.git" tag v0.9 "$REL"
+# v0.9 existed before that run, which reached the tag stage and moved v1.2.0.
+[[ "$(git -C "$T/origin.git" rev-parse refs/tags/v0.9)" == "$REL" && "$(git -C "$T/origin.git" tag | sort | tr '\n' ' ')" == "v0.9 v1.2.0 " ]] \
+  && ok "ship: other tags are never moved" || bad "ship: other tags changed: $(git -C "$T/origin.git" show-ref --tags)"
 ship "$A"   # build 8 is now in App Store Connect
 [[ $CODE -eq 1 ]] && grep -q 'not higher than 8' <<<"$OUT" && ok "ship: the same build cannot ship twice" || bad "ship: second run of build 8 (exit $CODE)"
-[[ "$(git -C "$T/origin.git" rev-parse refs/tags/v0.9)" == "$REL" ]] && ok "ship: other tags are never moved" || bad "ship: v0.9 moved"
 
 # --- upload and verify failures ----------------------------------------------------------------------------------------------
 change_release export_presets.cfg 's/^application\/version="8"/application\/version="9"/' "build 9"
@@ -495,21 +572,50 @@ ship "$A" --no-upload; KEPT="$T/shiphome/ShipTest-1.2.0-9"
 code0=$CODE; OUT0=$OUT
 FAKE_ALTOOL_EXIT=1 ship "$A" --upload-only "$KEPT"
 if [[ $code0 -eq 0 && $CODE -eq 1 ]] && grep -q '^ship: FAILED at upload: the upload failed' <<<"$(tail -n 1 <<<"$OUT")" \
+   && grep -q -F "If App Store Connect lists build 9 anyway, run next: $K/bin/ship.sh $A --verify-only" <<<"$(tail -n 1 <<<"$OUT")" \
    && [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$NEW" && -f "$KEPT/ShipTest.ipa" ]]; then
   ok "ship: a failed upload stops before verify and tag, and keeps the --no-upload build for a retry"
 else bad "ship: failed upload (exit $code0/$CODE): $(tail -n 3 <<<"$OUT0$OUT")"; fi
 FAKE_PROCESSED_STATE=PROCESSING ship "$A" --upload-only "$KEPT"
 if [[ $CODE -eq 1 ]] && grep -q '^ship: FAILED at verify: build 9 not VALID after [0-9]* s; last state seen: PROCESSING' <<<"$(tail -n 1 <<<"$OUT")" \
+   && grep -q -F "run next: $K/bin/ship.sh $A --verify-only" <<<"$(tail -n 1 <<<"$OUT")" \
    && [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$NEW" ]]; then ok "ship: verify times out with the last state it saw, and does not tag"
 else bad "ship: verify timeout (exit $CODE): $(tail -n 3 <<<"$OUT")"; fi
-change_release export_presets.cfg 's/^application\/version="9"/application\/version="10"/' "build 10"
+# --verify-only finishes that run once App Store Connect shows the build VALID.
+B9=$(git -C "$A" rev-parse HEAD)
+FAKE_PROCESSED_STATE=PROCESSING fails_before_upload "--verify-only still times out while the build is processing" verify "build 9 not VALID" --verify-only
+[[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$NEW" ]] || bad "--verify-only tagged a build that was not VALID"
+sed -i.bak 's/^9 PROCESSING$/9 VALID/' "$FAKE_ASC_BUILDS"; rm -f "$FAKE_ASC_BUILDS.bak"
+mkdir -p "$KEPT"; cp "$T/ship.json.orig" "$KEPT/ship.json"   # a kept build of 1.2.0 (9) still lying around
+sed -i.bak 's/"build": "7"/"build": "9"/' "$KEPT/ship.json"; rm -f "$KEPT/ship.json.bak"
+B=$(uploads); G0=$(calls godot); X0=$(calls xcodebuild); TS0=$(calls tests)
+ship "$A" --verify-only
+if [[ $CODE -eq 0 && $(uploads) -eq $B && $(calls godot) -eq $G0 && $(calls xcodebuild) -eq $X0 && $(calls tests) -eq $TS0 ]] \
+   && [[ "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$B9" && ! -e "$KEPT" ]] \
+   && grep -q "^ship: report: ShipTest 1.2.0 (9), commit ${B9:0:7}, uploaded earlier, VALID, tagged v1.2.0 (--verify-only)" <<<"$OUT"; then
+  ok "ship --verify-only verifies, tags, and reports a build already uploaded, with no tests, build, or upload, and deletes its kept folder"
+else bad "ship --verify-only (exit $CODE, uploads $B -> $(uploads)): $(tail -n 5 <<<"$OUT"); kept: $(ls -A "$T/shiphome")"; fi
+for s in tests build export upload; do
+  grep -q "^ship: $s: skipped (--verify-only" <<<"$OUT" || bad "ship --verify-only: $s not skipped"
+done
+for s in preflight verify tag; do
+  grep -q "^ship: $s: passed" <<<"$OUT" || bad "ship --verify-only: no pass line for $s"
+done
+change_release export_presets.cfg 's/^application\/version="9"/application\/version="12"/' "build 12"
+fails_before_upload "--verify-only refuses a build App Store Connect does not list" preflight "App Store Connect does not list build 12" --verify-only
+echo "12 VALID" >>"$FAKE_ASC_BUILDS"; echo "12 VALID" >>"$FAKE_ASC_BUILDS"
+fails_before_upload "--verify-only refuses a build listed more than once" preflight "lists build 12 2 times" --verify-only
+sed -i.bak '/^12 VALID$/d' "$FAKE_ASC_BUILDS"; rm -f "$FAKE_ASC_BUILDS.bak"
+code=0; out=$("$SHIP_BASH" "$K/bin/ship.sh" "$A" --no-upload --verify-only 2>&1) || code=$?
+[[ $code -eq 2 ]] && grep -q usage <<<"$out" && ok "ship: --verify-only with another mode is a usage error" || bad "ship: --no-upload --verify-only (exit $code)"
+change_release export_presets.cfg 's/^application\/version="12"/application\/version="13"/' "build 13"
 FAKE_PROCESSED_STATE=INVALID ship "$A"
-[[ $CODE -eq 1 ]] && grep -q 'FAILED at verify: App Store Connect processed build 10 as INVALID' <<<"$OUT" && ok "ship: an INVALID build fails verify at once" \
+[[ $CODE -eq 1 ]] && grep -q 'FAILED at verify: App Store Connect processed build 13 as INVALID' <<<"$OUT" && ok "ship: an INVALID build fails verify at once" \
   || bad "ship: INVALID (exit $CODE): $(tail -n 3 <<<"$OUT")"
 rm -rf "$T/shiphome"/ShipTest-*
 
 # --- the lock ---------------------------------------------------------------------------------------------------------------------
-change_release export_presets.cfg 's/^application\/version="10"/application\/version="11"/' "build 11"
+change_release export_presets.cfg 's/^application\/version="13"/application\/version="14"/' "build 14"
 mkdir -p "$T/lock/ship.lock"; sleep 60 & LIVE_PID=$!; echo "$LIVE_PID" >"$T/lock/ship.lock/pid"; echo "Other /x" >"$T/lock/ship.lock/app"
 B=$(uploads); ship "$A"
 if [[ $CODE -eq 1 ]] && grep -q "FAILED at setup: another ship is running (pid $LIVE_PID, Other /x)" <<<"$OUT" && [[ $(uploads) -eq $B && -d "$T/lock/ship.lock" ]] \

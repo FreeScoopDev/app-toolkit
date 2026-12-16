@@ -17,6 +17,7 @@ Joe's own folder: the run fetches and pushes a tag):
 ~/.claude/toolkit/bin/ship.sh <repo>                         # build, upload, verify, tag
 ~/.claude/toolkit/bin/ship.sh <repo> --no-upload             # build only; keeps the .ipa
 ~/.claude/toolkit/bin/ship.sh <repo> --upload-only <folder>  # upload what --no-upload kept
+~/.claude/toolkit/bin/ship.sh <repo> --verify-only           # finish a build already uploaded
 ```
 
 `--no-upload` stops after export and keeps the `.ipa` and its `ship.json`
@@ -28,28 +29,50 @@ checking its sha256, commit, version, build, and bundle id against
 `ship.json` and the repo. It never rebuilds. After a successful upload it
 deletes the kept folder; after a failed one it keeps it for a retry.
 
+`--verify-only` finishes a run whose build reached App Store Connect but
+did not get its tag: verify timed out, or altool reported an error although
+the build went up. Both failure lines end with the exact `--verify-only`
+command to run next. It runs every preflight check except one: instead of
+"the build number is higher than App Store Connect's highest", App Store
+Connect must list exactly the source's build number, once (`asc.py builds`
+has no version column, so the version is the source's). It skips tests,
+build, export, and upload, then runs verify, tag, and report, and deletes any
+kept folder for that app, version, and build. It never uploads.
+
+At startup, once App Store Connect's highest build is known, every kept
+folder of the app whose `ship.json` build is at or below it is deleted, one
+`ship: deleting the kept build <folder>` line each: such a build can never be
+uploaded. (The folder an `--upload-only` run names is left for its own check
+to refuse.)
+
 Every stage prints `ship: <stage>: started` and `ship: <stage>: passed` (or
 `skipped`, with why). The first failure prints the last lines of the failing
 tool's output, then one line, `ship: FAILED at <stage>: <reason>`, and exits
-1. A usage or `app.json` error exits 2.
+1. A usage or `app.json` error exits 2. A run only succeeds by reaching its
+end: if it exits 0 any earlier (macOS's bash 3.2 aborts that way on an
+unbound variable), the exit trap prints a FAILED line and exits 1.
 
 ## Stages
 
 | Stage | What it does | Fails when |
 | --- | --- | --- |
 | (setup) | Reads `app.json`'s `ship` section; takes the one ship lock for this Mac (`~/Library/Caches/app-toolkit/ship.lock`); deletes any scratch folder a killed run left | the section is missing, malformed, or has an unknown key; the engine has no backend; another ship is running (a lock whose process is gone is taken over) |
-| preflight | Checks the repo and App Store Connect before anything is built | the tree has uncommitted or untracked files; HEAD is not on `origin/main`; HEAD is not the release PR's merge commit (`bin/release-build-check.sh`, which looks the PR up with `gh`); the version or build is missing, or differs between the source files; `changelog.d/` (when the repo has one) holds anything but `README.md`; the build number is not higher than the highest build `asc.py builds` lists for the bundle id; `asc.py` cannot list builds; the upload credentials or `altool` are missing (not checked with `--no-upload`). Godot: the preset's bundle id or team differs from `app.json`; its `min_ios_version` is below `minIOS`; the shop file cannot be read. `--upload-only`: the kept `.ipa` changed, or was built from another commit, version, build, or bundle id |
-| tests | Copies the commit to a scratch folder (`git clone --shared`, nothing written to the repo) and runs `ship.testCommand` there; then resets any tracked file the tests touched | the tests fail |
+| preflight | Checks the repo and App Store Connect before anything is built | the tree has uncommitted or untracked files; HEAD is not on `origin/main`; HEAD is not the release PR's merge commit (`bin/release-build-check.sh`, which looks the PR up with `gh`); the version or build is missing, or differs between the source files; `changelog.d/` (when the repo has one) holds anything but `README.md`; the build number is not higher than the highest build `asc.py builds` lists for the bundle id (`--verify-only`: the build number is not listed exactly once); `asc.py` cannot list builds; the upload credentials or `altool` are missing (not checked with `--no-upload`). Godot: the preset's bundle id or team differs from `app.json`; its `min_ios_version` is below `minIOS`; the shop file cannot be read. `--upload-only`: the kept `.ipa` changed, or was built from another commit, version, build, or bundle id |
+| tests | Copies the commit to a scratch folder (`git clone --shared`, nothing written to the repo) and runs `ship.testCommand` there; then resets any tracked file the tests touched and deletes every file they wrote, ignored ones too (`git clean -ffdx`) | the tests fail |
 | build | The engine's backend makes an `.xcarchive` from the scratch copy (Godot below) | any backend check |
 | export | `xcodebuild -exportArchive`, method `app-store-connect`, destination `export` (nothing leaves the Mac), automatic signing with `ship.teamId`; reads the `.ipa`'s own `Info.plist` | the export fails; it makes no `.ipa` or more than one; the `.ipa`'s bundle id, version, or build is not the source's |
 | upload | Checks the `.ipa`'s sha256 against `ship.json`, then `xcrun altool --upload-package <ipa> --api-key … --api-issuer … --p8-file-path … --output-format json` | altool fails |
-| verify | Polls `asc.py builds` every 60 s until the build shows `VALID` | the build shows `INVALID` or `FAILED`; or it is not `VALID` after `ship.verifyTimeoutMinutes` (default 60), with the last state seen |
+| verify | Polls `asc.py builds` every 60 s until the build shows `VALID` | the build shows `INVALID` or `FAILED`; or it is not `VALID` after `ship.verifyTimeoutMinutes` (default 60), with the last state seen and the `--verify-only` command |
 | tag | Pushes a lightweight `v<version>` tag on the shipped commit, and updates the local copy | the push fails |
 | report | One line: app, version, build, commit, `.ipa` size, and what was done | |
 
 Scratch builds live in `~/Library/Caches/app-toolkit/ship/run-<App>.*` and are
 deleted when the run ends, pass or fail. Only a `--no-upload` run keeps
 anything: the `.ipa` and `ship.json`, which its report names.
+
+`bin/ship.sh` runs under macOS's `/bin/bash` (3.2). There, `"${a[@]}"` on an
+empty array aborts under `set -u`, so every array that may be empty is
+expanded as `${a[@]+"${a[@]}"}`.
 
 **Tags.** A version's tag is pushed when its build is uploaded and VALID. If
 `v<version>` already exists on another commit, this is a re-ship of the same
@@ -163,4 +186,8 @@ fake credentials, and a temp git repo with a bare origin. Each check above
 has a case that breaks it and must stop the run before the upload; the
 `--no-upload` then `--upload-only` case proves the uploaded bytes are the
 built bytes; the tag, lock, and cleanup cases run for real against the temp
-repo; and no run may print a credential value.
+repo; and no run may print a credential value. On macOS it runs `bin/ship.sh`
+with `/bin/bash`, so the smallest-config case (empty `requiredInProject`, no
+`editorPlugins` or `presetOptions`) proves the bash 3.2 expansions; on CI's
+bash 5 a copy of the toolkit whose backend exits 0 mid-build proves the
+early-exit check.
