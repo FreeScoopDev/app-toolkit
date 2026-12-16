@@ -385,6 +385,19 @@ def confirm(api, args, lines):
     api.confirmed = True
 
 
+def report_status(api, args, status):
+    """Writes the outcome of a write to --status-file, when given: "unchanged",
+    or "changed" (attach-build adds " previous=<build>|none"). Callers such as
+    ship.sh decide from this file, which no text being set can forge."""
+    path = getattr(args, "status_file", None)
+    if path and not api.dry_run:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(status + "\n")
+        except OSError as e:
+            raise Fail(f"Cannot write the status file {path}: {e}", 1)
+
+
 def read_text(path, limit, what):
     try:
         with open(path, encoding="utf-8") as f:
@@ -525,6 +538,7 @@ def set_text(api, args, field, label, limit, any_state):
     current = attrs(loc).get(field)
     if not api.dry_run and (current or "").strip() == text:
         api.say(f"{label} for {attrs(loc).get('locale')} already matches {args.file}. Nothing to do.")
+        report_status(api, args, "unchanged")
         return
     confirm(api, args, [f"{label} of {args.version} ({attrs(loc).get('locale')}), from:"] + indent(current)
             + ["to:"] + indent(text))
@@ -532,6 +546,7 @@ def set_text(api, args, field, label, limit, any_state):
                      resource("appStoreVersionLocalizations", {field: text}, rid=loc["id"]))
     if done is not None:
         api.say(f"{label} updated.")
+    report_status(api, args, "changed")
 
 
 def cmd_set_whats_new(api, args):
@@ -565,6 +580,7 @@ def cmd_attach_build(api, args):
     current = attached_build(api, version["id"])
     if not api.dry_run and current and current["id"] == build["id"]:
         api.say(f"Build {args.build} is already attached to {args.version}. Nothing to do.")
+        report_status(api, args, "unchanged")
         return
     was = attrs(current).get("version") if current else "none"
     confirm(api, args, [f"build attached to {args.version}: {was} -> {args.build}"])
@@ -572,6 +588,7 @@ def cmd_attach_build(api, args):
               {"data": {"type": "builds", "id": build["id"]}})
     if not api.dry_run:
         api.say(f"Build {args.build} attached to {args.version}.")
+    report_status(api, args, f"changed previous={was}")
 
 
 # --- TestFlight What to Test -----------------------------------------------
@@ -668,17 +685,20 @@ def cmd_set_what_to_test(api, args):
     current = attrs(loc).get("whatsNew") if loc else None
     if loc and current == text:
         api.say(f"What to Test for {locale} already matches. Nothing to do.")
+        report_status(api, args, "unchanged")
         return
     if loc:
         confirm(api, args, [f"What to Test of build {args.build} ({locale}), from:"] + indent(current) + ["to:"] + indent(text))
         api.write("PATCH", f"/v1/betaBuildLocalizations/{loc['id']}",
                   resource("betaBuildLocalizations", body_attrs, rid=loc["id"]))
         api.say(f"What to Test for {locale} updated.")
+        report_status(api, args, "changed")
     else:
         confirm(api, args, [f"What to Test of build {args.build}: add {locale} (it has: {have}), text:"] + indent(text))
         api.write("POST", "/v1/betaBuildLocalizations",
                   resource("betaBuildLocalizations", {"locale": locale, **body_attrs}, {"build": ("builds", build["id"])}))
         api.say(f"What to Test for {locale} added.")
+        report_status(api, args, "changed")
 
 
 def cmd_submit(api, args):
@@ -986,6 +1006,9 @@ def limit_arg(text):
     return n
 
 
+STATUS_HELP = "after a successful run, write 'changed' or 'unchanged' to this file"
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="asc.py", description="App Store Connect from the command line. "
                                 "Writes print what they will change and need --yes; --dry-run sends nothing.")
@@ -1019,8 +1042,10 @@ def build_parser():
         c = add(name, func, text, write=True, version=True)
         c.add_argument("--file", required=True, help="UTF-8 text file")
         c.add_argument("--locale", help="needed when the version has more than one localization")
+        c.add_argument("--status-file", help=STATUS_HELP)
     c = add("attach-build", cmd_attach_build, "Attach a processed build to a version.", write=True, version=True)
     c.add_argument("--build", required=True, help="build number")
+    c.add_argument("--status-file", help=STATUS_HELP + " (changed adds previous=<build>|none)")
     c = add("what-to-test", cmd_what_to_test, "Show a build's TestFlight What to Test, per locale.")
     c.add_argument("--build", required=True, help="build number")
     c.add_argument("--version", help="version string; needed when two builds share the number")
@@ -1029,6 +1054,7 @@ def build_parser():
     c.add_argument("--build", required=True, help="build number")
     c.add_argument("--version", help="version string; needed when two builds share the number")
     c.add_argument("--locale", help="needed when the build has several localizations, or none yet")
+    c.add_argument("--status-file", help=STATUS_HELP)
     given = c.add_mutually_exclusive_group(required=True)
     given.add_argument("--text", help="the text (use --text=... when it starts with a dash)")
     given.add_argument("--file", help="UTF-8 text file, sent byte for byte")

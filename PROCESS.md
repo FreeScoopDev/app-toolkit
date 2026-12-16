@@ -188,32 +188,36 @@ Production lacks a field the models need, a record of that type that sets it
 can't sync from a TestFlight or App Store build (every record of the type, for
 a field that's always set), and nothing in the code shows it (PlowR 1.2.0 had
 ten). **The release PR is never auto-merged. Merging it is Joe's decision to
-ship.** Its description starts with a **Ship Card**:
+ship.** Its description starts with a **Ship Card**. Each part is written
+under its own heading, with exactly the heading text below (any level), so
+every part ends where the next heading starts; a part that is omitted has no
+heading:
 
-- **What's New**: App Store copy covering everything users have not seen since
-  the version that is *live* (check `https://itunes.apple.com/lookup?id=<Apple
+- `What's New (App Store)`: App Store copy covering everything users have not
+  seen since the version that is *live* (check `https://itunes.apple.com/lookup?id=<Apple
   ID>`), not just since the last cut.
-- **What to Test**: TestFlight copy.
-- **QA cards**: the Testing/QA cards from the Notion Releases page. The
+- `What to Test (TestFlight)`: TestFlight copy.
+- `QA cards`: the Testing/QA cards from the Notion Releases page. The
   regression card includes the release-checker's **For the regression QA
   card** steps (Dynamic Type at the largest sizes, contrast in light and dark
   mode), which can only be checked on a device.
-- **QA pre-pass**, for an app that has one (its `CLAUDE.md` says so; PlowR:
+- `QA pre-pass`, for an app that has one (its `CLAUDE.md` says so; PlowR:
   `scripts/qa_prepass.sh <commit>`): Claude runs it on the release branch's
   head and gives the result, check by check, with the run folder. A failing
   check is fixed through "Every change" or listed as a known issue Joe
   accepts. The steps the app's pre-pass document marks device only are
   listed as **untested**, unless Joe ran them: a pass never covers them.
-- **Console steps**: anything only Joe can do (a CloudKit schema deploy, an
+- `Console steps`: anything only Joe can do (a CloudKit schema deploy, an
   App Store Connect product), written as exact clicks. Omitted when none.
-- **Release check**: the `release-checker` report.
-- **Crashes and feedback**: what `crash-triage` found and what Joe reported
+- `Release check`: the `release-checker` report.
+- `Crashes and feedback`: what `crash-triage` found and what Joe reported
   from Organizer and TestFlight, with what was done about each, or "nothing
   new since vX.Y".
 
-Note: `bin/ship.sh --prepare` reads two sections of the merged card by their
-headings, `What's New (App Store)` and `What to Test (TestFlight)`, each used
-exactly once and written as plain text (`docs/ship.md` has the exact format).
+Note: `bin/ship.sh --prepare` sends the What's New and What to Test parts of
+the merged card to App Store Connect exactly as written, so both are plain
+text: no Markdown or HTML (`docs/ship.md` has the format and what is refused).
+An edit to the description after the merge stops it unless Joe accepts it.
 
 After the release sync has made the Notion Releases row, Claude spawns the
 `help-drafter` agent with the app, repo path, version, release PR and that

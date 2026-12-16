@@ -713,6 +713,39 @@ class WriteTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 asc.main(argv, env={}, send=Fake([]), out=io.StringIO())
 
+    def test_status_file_says_changed_or_unchanged(self):
+        """ship.sh decides "already set" from --status-file, not from the
+        output, which echoes the text being set."""
+        status = os.path.join(self.tmp.name, "status.txt")
+
+        def run_status(argv, routes):
+            if os.path.exists(status):
+                os.remove(status)
+            code, _, _, _ = run(argv + ["--status-file", status, "--yes"], routes)
+            with open(status, encoding="utf-8") as f:
+                return code, f.read()
+        wn = ["set-whats-new", "com.x.app", "2.0", "--file"]
+        patch = ("PATCH", "/v1/appStoreVersionLocalizations/L1", {"data": {"id": "L1"}})
+        self.assertEqual(run_status(wn + [self.file("New notes")], [APP, version(), locs(), patch]), (0, "changed\n"))
+        # Text that only quotes the phrase is still a change.
+        self.assertEqual(run_status(wn + [self.file("Old notes already matches")], [APP, version(), locs(), patch]),
+                         (0, "changed\n"))
+        self.assertEqual(run_status(wn + [self.file("Old notes", "same.txt")], [APP, version(), locs()]), (0, "unchanged\n"))
+        ab = ["attach-build", "com.x.app", "2.0", "--build", "41"]
+        self.assertEqual(run_status(ab, self.build_routes()), (0, "changed previous=40\n"))
+        self.assertEqual(run_status(ab, self.build_routes(attached=None)), (0, "changed previous=none\n"))
+        self.assertEqual(run_status(ab, self.build_routes(attached="B1")), (0, "unchanged\n"))
+        wt = ["set-what-to-test", "com.x.app", "--build", "41", "--text"]
+        self.assertEqual(run_status(wt + ["New steps"], self.wtt_routes()), (0, "changed\n"))
+        self.assertEqual(run_status(wt + ["Old steps"], self.wtt_routes()), (0, "unchanged\n"))
+        self.assertEqual(run_status(["set-what-to-test", "com.x.app", "--build", "41", "--locale", "fr-FR", "--text", "T"],
+                                    self.wtt_routes()), (0, "changed\n"))
+        # A refused write leaves no status.
+        os.remove(status)
+        code, _, _, _ = run(wn + [self.file("New notes"), "--status-file", status, "--yes"],
+                            [APP, version("READY_FOR_DISTRIBUTION"), locs()])
+        self.assertEqual((code, os.path.exists(status)), (1, False))
+
     def test_set_what_to_test_shows_apples_refusal(self):
         def refuse(body):
             raise asc.Fail(asc.describe_http_error("PATCH", BASE + "/v1/betaBuildLocalizations/T1", 409,

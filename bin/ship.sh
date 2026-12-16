@@ -29,6 +29,9 @@
 #                                           one write: create-version,
 #                                           whats-new, attach-build, or
 #                                           what-to-test
+#   --accept-card-edit                      with --prepare or --prepare-only:
+#                                           use a Ship Card edited after the
+#                                           merge (otherwise preflight stops)
 #
 # Stages, in order: preflight, tests, build, export, upload, verify, tag,
 # prepare (only with --prepare or --prepare-only), report. Each prints one
@@ -61,7 +64,7 @@ SHIP_HOME=${SHIP_HOME:-"$HOME/Library/Caches/app-toolkit/ship"}
 LOCK_DIR=${SHIP_LOCK_DIR:-"$HOME/Library/Caches/app-toolkit"}
 VERIFY_INTERVAL=${SHIP_VERIFY_INTERVAL:-60}
 
-usage() { echo "usage: ship.sh <repo> [--prepare | --no-upload | --upload-only <kept folder> | --verify-only | --rehearse | --prepare-only [--step create-version|whats-new|attach-build|what-to-test]]" >&2; exit 2; }
+usage() { echo "usage: ship.sh <repo> [--prepare | --no-upload | --upload-only <kept folder> | --verify-only | --rehearse | --prepare-only [--step create-version|whats-new|attach-build|what-to-test]] [--accept-card-edit (with --prepare or --prepare-only)]" >&2; exit 2; }
 
 # --- output ------------------------------------------------------------------
 STAGE=""
@@ -124,23 +127,46 @@ prepare_die() {
   fi
   die "uploaded, verified, and tagged; prepare failed at $1: $2; run next: $PREPARE_CMD"
 }
+# asc_error <file>: asc.py's whole error output, scrubbed of the key's
+# values, to stderr between two rulers; prints its last non-blank line (the
+# reason: asc.py's own, or App Store Connect's) for the one-line FAILED.
+asc_error() {
+  local scrubbed
+  scrubbed=$("${SHIPPY[@]}" scrub-file "$1" 2>/dev/null) || scrubbed="(asc.py's output could not be read)"
+  { echo "---- asc.py error output ----"; sed '/^[[:space:]]*$/d; s/^/    /' <<<"$scrubbed"; echo "----"; } >&2
+  sed '/^[[:space:]]*$/d' <<<"$scrubbed" | tail -n 1 | sed 's/^[[:space:]]*//'
+}
 # asc_write <step> <asc.py args...>: one asc.py call; its output goes to
-# asc-<step>.log and its errors to asc-<step>.err, whose last line (asc.py's
-# reason, or App Store Connect's own) is the one-line reason on failure.
+# asc-<step>.log and its errors to asc-<step>.err, shown in full on failure.
+# Every write but create-version (which the version list decides) is given
+# --status-file, and ASC_STATUS is then what asc.py wrote there ("changed",
+# "changed previous=<build>|none", or "unchanged"): "already set" is never
+# read from asc.py's output, which echoes the card's text.
+ASC_STATUS=""
 asc_write() {
   local step=$1; shift
-  local code=0
-  python3 "$ASC" "$@" >"$WORK/asc-$step.log" 2>"$WORK/asc-$step.err" || code=$?
+  local code=0 status="$WORK/asc-$step.status"
+  local extra=(--status-file "$status")
+  [ "$step" = create-version ] && extra=()
+  rm -f -- "$status"
+  python3 "$ASC" "$@" ${extra[@]+"${extra[@]}"} >"$WORK/asc-$step.log" 2>"$WORK/asc-$step.err" || code=$?
   if [ $code -ne 0 ]; then
     local reason src="$WORK/asc-$step.err"
     [ -s "$src" ] || src="$WORK/asc-$step.log"
-    reason=$(sed '/^[[:space:]]*$/d' "$src" | tail -n 1 | sed 's/^[[:space:]]*//')
+    reason=$(asc_error "$src")
     prepare_die "$step" "${reason:-asc.py $1 exited $code}"
   fi
+  [ "$step" = create-version ] && return 0
+  ASC_STATUS=$(head -n 1 "$status" 2>/dev/null) || ASC_STATUS=""
+  case "$ASC_STATUS" in
+    changed | "changed previous="* | unchanged) ;;
+    *) prepare_die "$step" "asc.py $1 succeeded but wrote no status (${ASC_STATUS:-no status file})" ;;
+  esac
 }
 # show_text <file>: the exact text, one "    | " line per line.
 show_text() { sed 's/^/    | /' "$1"; echo; }
 LOCALE_ARGS=()
+CARD_EDITED_AT=""
 prepare_stage() {
   stage prepare "App Store Connect, ${STEP:-every write}; never submits"
   [ -n "$SHIP_LOCALE" ] && LOCALE_ARGS=(--locale "$SHIP_LOCALE")
@@ -150,41 +176,44 @@ prepare_stage() {
   for step in $steps; do
     case "$step" in
       create-version)
-        local vout vstate
+        local vout vstate veditable
         vout=$(python3 "$ASC" versions "$SHIP_BUNDLE_ID" 2>"$WORK/asc.err") \
-          || prepare_die create-version "could not list App Store versions: $(tail -n 1 "$WORK/asc.err")"
+          || prepare_die create-version "could not list App Store versions: $(asc_error "$WORK/asc.err")"
         vstate=$("${SHIPPY[@]}" asc-version-state "$SRC_VERSION" IOS <<<"$vout" 2>"$WORK/asc.err") \
           || prepare_die create-version "$(tail -n 1 "$WORK/asc.err")"
-        case "$vstate" in
-          NONE)
-            asc_write create-version create-version "$SHIP_BUNDLE_ID" "$SRC_VERSION" --yes
-            echo "ship: prepare: create-version: created version $SRC_VERSION" ;;
-          PREPARE_FOR_SUBMISSION | DEVELOPER_REJECTED | REJECTED | METADATA_REJECTED | INVALID_BINARY)
-            echo "ship: prepare: create-version: already set (version $SRC_VERSION exists, $vstate)" ;;
-          *) prepare_die create-version "version $SRC_VERSION is $vstate in App Store Connect; prepare only fills a version that is being prepared" ;;
-        esac
+        if [ "$vstate" = NONE ]; then
+          asc_write create-version create-version "$SHIP_BUNDLE_ID" "$SRC_VERSION" --yes
+          echo "ship: prepare: create-version: created version $SRC_VERSION"
+        else
+          # Which states can still be edited is asc.py's EDITABLE_STATES, the one list.
+          veditable=$("${SHIPPY[@]}" editable "$vstate" 2>"$WORK/asc.err") || prepare_die create-version "$(tail -n 1 "$WORK/asc.err")"
+          [ "$veditable" = yes ] || prepare_die create-version "version $SRC_VERSION is $vstate in App Store Connect; prepare only fills a version that is being prepared"
+          echo "ship: prepare: create-version: already set (version $SRC_VERSION exists, $vstate)"
+        fi
         PREPARE_DONE="$PREPARE_DONE version $SRC_VERSION exists;" ;;
       whats-new)
         echo "ship: prepare: What's New, from release PR #$CARD_PR, exactly as it will be set:"
         show_text "$CARD/whats-new.txt"
         asc_write whats-new set-whats-new "$SHIP_BUNDLE_ID" "$SRC_VERSION" --file "$CARD/whats-new.txt" \
           ${LOCALE_ARGS[@]+"${LOCALE_ARGS[@]}"} --yes
-        if grep -q 'already matches' "$WORK/asc-whats-new.log"; then
+        if [ "$ASC_STATUS" = unchanged ]; then
           echo "ship: prepare: whats-new: already set"
         else echo "ship: prepare: whats-new: set"; fi
         PREPARE_DONE="$PREPARE_DONE What's New set from release PR #$CARD_PR;" ;;
       attach-build)
         asc_write attach-build attach-build "$SHIP_BUNDLE_ID" "$SRC_VERSION" --build "$SRC_BUILD" --yes
-        if grep -q 'is already attached' "$WORK/asc-attach-build.log"; then
-          echo "ship: prepare: attach-build: already set (build $SRC_BUILD)"
-        else echo "ship: prepare: attach-build: attached build $SRC_BUILD"; fi
+        case "$ASC_STATUS" in
+          unchanged) echo "ship: prepare: attach-build: already set (build $SRC_BUILD)" ;;
+          "changed previous=none") echo "ship: prepare: attach-build: attached build $SRC_BUILD" ;;
+          *) echo "ship: prepare: attach-build: replaced build ${ASC_STATUS#changed previous=} with $SRC_BUILD" ;;
+        esac
         PREPARE_DONE="$PREPARE_DONE build $SRC_BUILD attached;" ;;
       what-to-test)
         echo "ship: prepare: What to Test, from release PR #$CARD_PR, exactly as it will be set:"
         show_text "$CARD/what-to-test.txt"
         asc_write what-to-test set-what-to-test "$SHIP_BUNDLE_ID" --build "$SRC_BUILD" --version "$SRC_VERSION" \
           --file "$CARD/what-to-test.txt" ${LOCALE_ARGS[@]+"${LOCALE_ARGS[@]}"} --yes
-        if grep -q 'already matches' "$WORK/asc-what-to-test.log"; then
+        if [ "$ASC_STATUS" = unchanged ]; then
           echo "ship: prepare: what-to-test: already set"
         else echo "ship: prepare: what-to-test: set"; fi
         PREPARE_DONE="$PREPARE_DONE TestFlight What to Test set for build $SRC_BUILD from release PR #$CARD_PR;" ;;
@@ -198,6 +227,9 @@ prepare_report() {
   [ -n "$SHIP_APPLE_ID" ] && link="https://appstoreconnect.apple.com/apps/$SHIP_APPLE_ID/distribution/ios/version/inflight"
   echo "ship: report: App Store Connect, $SHIP_APP $SRC_VERSION:"
   echo "ship: report:   filled in:${PREPARE_DONE%;}"
+  if [ -n "$CARD_EDITED_AT" ]; then
+    echo "ship: report:   the Ship Card was edited after the merge ($CARD_EDITED_AT) and used as it is now (--accept-card-edit)"
+  fi
   if [ -n "$STEP" ]; then
     echo "ship: report:   only --step $STEP ran; the other writes are still to run (--prepare-only, or one --step at a time)"
   fi
@@ -233,6 +265,7 @@ MODE=full
 KEPT=""
 PREPARE=no
 STEP=""
+ACCEPT_EDIT=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-upload) [ "$MODE" = full ] || usage; MODE=no-upload; shift ;;
@@ -248,12 +281,16 @@ while [ $# -gt 0 ]; do
     --step) [ -z "$STEP" ] && [ $# -ge 2 ] || usage
       case "$2" in create-version | whats-new | attach-build | what-to-test) STEP=$2 ;; *) usage ;; esac
       shift 2 ;;
+    # A Ship Card edited after the merge is used only when Joe says so.
+    --accept-card-edit) [ "$ACCEPT_EDIT" = no ] || usage; ACCEPT_EDIT=yes; shift ;;
     *) usage ;;
   esac
 done
 # --prepare only on a full ship; --step only with --prepare-only.
 if [ "$PREPARE" = yes ] && [ "$MODE" != full ]; then usage; fi
 if [ -n "$STEP" ] && [ "$MODE" != prepare-only ]; then usage; fi
+# --accept-card-edit only where a Ship Card is read.
+if [ "$ACCEPT_EDIT" = yes ] && [ "$PREPARE" != yes ] && [ "$MODE" != prepare-only ]; then usage; fi
 [ -d "$REPO_ARG" ] || usage_die "$REPO_ARG is not a folder"
 REPO=$(cd "$REPO_ARG" && pwd)
 git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1 || usage_die "$REPO is not a git checkout"
@@ -330,6 +367,9 @@ SHA=$(g rev-parse HEAD) || die "could not read HEAD in $REPO"
 # The command that finishes a run whose build reached App Store Connect, and
 # the commit it must be run at (the upload marker holds it).
 VERIFY_HINT="run next, with HEAD still at $SHA: $VERIFY_CMD"
+# A --prepare run that stops before its prepare stage needs both: verify and
+# tag first, then the App Store Connect writes.
+[ "$PREPARE" = yes ] && VERIFY_HINT="run next, with HEAD still at $SHA: $VERIFY_CMD, then the prepare stage: $PREPARE_CMD"
 if [ "$MODE" = rehearse ]; then
   # The only checks a rehearsal skips: they tie a real ship to the release
   # merge commit and to App Store Connect, and a release PR branch (or
@@ -378,6 +418,18 @@ if [ "$PREPARE" = yes ] || [ "$MODE" = prepare-only ]; then
   mkdir -p "$CARD" || die "could not make $CARD"
   gh pr view "$PR_NUM" --repo "$SLUG" --json number,body,mergeCommit >"$CARD/pr.json" 2>"$WORK/gh.err" \
     || die "could not read release PR #$PR_NUM with gh: $(tail -n 1 "$WORK/gh.err")"
+  # The description as it is now must be the one Joe merged: its edit
+  # history, read after the body (so an edit in between shows up), has no
+  # edit at or after the merge, unless --accept-card-edit. History that
+  # cannot be read stops the run. lib/ship.py card-edits says more.
+  EDITS_QUERY=$(shippy_out edits-query)
+  gh api graphql -F owner="${SLUG%/*}" -F name="${SLUG##*/}" -F number="$PR_NUM" -f query="$EDITS_QUERY" \
+    >"$CARD/edits.json" 2>"$WORK/gh.err" \
+    || die "could not read release PR #$PR_NUM's edit history with gh: $(tail -n 1 "$WORK/gh.err"); not using a card that may have been edited after the merge"
+  EDIT_VARS=$(shippy_out card-edits "$CARD/edits.json" "$ACCEPT_EDIT"); eval "$EDIT_VARS"
+  if [ -n "$CARD_EDITED_AT" ]; then
+    echo "ship: preflight: WARNING: the Ship Card was edited after the merge (last edit $CARD_EDITED_AT, merged $CARD_MERGED_AT); --accept-card-edit: using it as it is now"
+  fi
   CARD_VARS=$(shippy_out card "$CARD/pr.json" "$SHA" "$CARD"); eval "$CARD_VARS"
 fi
 if [ "$MODE" != no-upload ] && [ "$MODE" != rehearse ]; then
