@@ -30,7 +30,7 @@ from pathlib import Path
 
 TOOLKIT = Path(__file__).resolve().parent.parent
 ENGINES = ("godot", "xcode")
-SHIP_KEYS = {"engine", "teamId", "bundleId", "testCommand", "verifyTimeoutMinutes", "godot"}
+SHIP_KEYS = {"engine", "teamId", "bundleId", "testCommand", "verifyTimeoutMinutes", "godot", "appleId", "locale"}
 GODOT_KEYS = {"preset", "exportName", "minIOS", "prepare", "editorPlugins", "requiredInProject",
               "packForbidden", "iap"}
 IAP_KEYS = {"shopFile", "build", "presetOptions", "requiredInProject", "marker"}
@@ -115,9 +115,18 @@ def cmd_config(repo):
     timeout = ship.get("verifyTimeoutMinutes", 60)
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 240:
         raise Fail("app.json: ship.verifyTimeoutMinutes must be a whole number from 1 to 240")
+    # Optional, for the prepare stage: the app's numeric Apple ID (only for the
+    # link to the version page) and the locale its texts are set in (needed
+    # when the version has more than one localization).
+    apple_id = ship.get("appleId", "")
+    if "appleId" in ship and not (isinstance(apple_id, str) and re.fullmatch(r"\d{6,12}", apple_id)):
+        raise Fail("app.json: ship.appleId must be the app's numeric Apple ID, as a string of digits")
+    locale = ship.get("locale", "")
+    if "locale" in ship and not (isinstance(locale, str) and re.fullmatch(r"[a-z]{2,3}(-[A-Za-z0-9]{2,8})*", locale)):
+        raise Fail("app.json: ship.locale must be a locale code such as en-US")
     out = [f"SHIP_APP={q(_str(cfg, 'app', ''))}", f"SHIP_ENGINE={q(engine)}", f"SHIP_TEAM_ID={q(team)}",
            f"SHIP_BUNDLE_ID={q(bundle)}", shell_array("SHIP_TEST_CMD", test),
-           f"SHIP_VERIFY_TIMEOUT_MINUTES={timeout}"]
+           f"SHIP_VERIFY_TIMEOUT_MINUTES={timeout}", f"SHIP_APPLE_ID={q(apple_id)}", f"SHIP_LOCALE={q(locale)}"]
     if engine == "godot":
         g = ship.get("godot")
         if not isinstance(g, dict):
@@ -514,6 +523,106 @@ def cmd_kept_stale(home, app, highest):
             print(d)
 
 
+def cmd_asc_version_state(version, platform):
+    """The state asc.py versions lists for this exact version and platform,
+    or NONE when it lists none. Two rows for one version is an error."""
+    lines = sys.stdin.read().splitlines()
+    if not lines or lines[0].split()[:3] != ["VERSION", "PLATFORM", "STATE"]:
+        raise Fail("asc.py versions printed something other than its table", 1)
+    states = [p[2] for p in (l.split() for l in lines[1:]) if len(p) >= 3 and p[0] == version and p[1] == platform]
+    if len(states) > 1:
+        raise Fail(f"App Store Connect lists {platform} version {version} {len(states)} times", 1)
+    print(states[0] if states else "NONE")
+
+
+# --- the Ship Card (the release PR's description) ------------------------------
+# The prepare stage sets only text Joe approved: the two sections of the
+# merged release PR's Ship Card, taken exactly as written. docs/ship.md
+# describes the format; anything that does not fit it stops the stage before
+# any write, with one line saying why. Nothing is ever trimmed or reworded,
+# beyond dropping the blank lines around a section and reading Windows line
+# endings (which GitHub keeps for text typed in the browser) as plain ones.
+
+CARD_SECTIONS = (("whats-new", "What's New (App Store)"), ("what-to-test", "What to Test (TestFlight)"))
+WHATS_NEW_MAX = 4000  # App Store Connect Help, "App information": What's New is "Limited to 4000 characters"
+HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+FENCE = re.compile(r"^ {0,3}(```|~~~)")
+RULE = re.compile(r"^ {0,3}(=+|-{3,}|\*{3,}|_{3,})[ \t]*$")
+PLACEHOLDER = re.compile(r"\b(?:TBD|TODO|FIXME|XXX)\b|lorem ipsum", re.I)
+# Markdown GitHub renders but App Store Connect would show as typed, or hide
+# from Joe: what he approved would not be what testers and customers see.
+MARKUP = (("<!--", "an HTML comment (hidden on GitHub, sent as typed)"), ("**", "bold Markdown (**)"),
+          ("__", "Markdown emphasis (__)"), ("`", "code Markdown (`)"), ("](", "a Markdown link"),
+          ("<br", "an HTML line break"))
+
+
+def card_sections(body):
+    """{key: text} for the Ship Card sections, checked strictly."""
+    lines = body.replace("\r\n", "\n").split("\n")
+    heads, in_fence = [], False  # (line index, level, text)
+    for i, line in enumerate(lines):
+        if FENCE.match(line):
+            in_fence = not in_fence
+            continue
+        m = None if in_fence else HEADING.match(line)
+        if m:
+            text = re.sub(r"[ \t]+#+$", "", m.group(2) or "").strip()
+            heads.append((i, len(m.group(1)), text))
+    found = {}
+    for key, title in CARD_SECTIONS:
+        at = [h for h in heads if h[2] == title]
+        if not at:
+            raise Fail(f"the Ship Card has no \"{title}\" heading", 1)
+        if len(at) > 1:
+            raise Fail(f"the Ship Card has {len(at)} \"{title}\" headings; it needs exactly one", 1)
+        start, level, _ = at[0]
+        after = [h for h in heads if h[0] > start]
+        # A deeper heading inside a section is refused (the text would stop
+        # short of what Joe read), unless it is the other card section.
+        titles = [t for _, t in CARD_SECTIONS]
+        if after and after[0][1] > level and after[0][2] not in titles:
+            raise Fail(f"\"{title}\" has a sub-heading in it (\"{after[0][2]}\"); the section must be plain text", 1)
+        end = after[0][0] if after else len(lines)
+        part = lines[start + 1:end]
+        for line in part:
+            if FENCE.match(line):
+                raise Fail(f"\"{title}\" has a code block in it; the section must be plain text", 1)
+            if RULE.match(line):
+                raise Fail(f"\"{title}\" has a horizontal rule or underline heading in it; the section must be plain text", 1)
+        text = "\n".join(part).strip()
+        if not text:
+            raise Fail(f"the Ship Card's \"{title}\" section is empty", 1)
+        m = PLACEHOLDER.search(text)
+        if m:
+            raise Fail(f"the Ship Card's \"{title}\" still has a placeholder ({m.group(0)})", 1)
+        for mark, what in MARKUP:
+            if mark in text:
+                raise Fail(f"the Ship Card's \"{title}\" has {what}; write it as the plain text Apple will show", 1)
+        found[key] = text
+    if len(found["whats-new"]) > WHATS_NEW_MAX:
+        raise Fail(f"the Ship Card's What's New is {len(found['whats-new'])} characters; App Store Connect "
+                   f"allows {WHATS_NEW_MAX}", 1)
+    return found
+
+
+def cmd_card(pr_json, sha, outdir):
+    """Reads `gh pr view --json number,body,mergeCommit` output, checks the PR
+    is the one merged as sha, and writes whats-new.txt and what-to-test.txt
+    (UTF-8, exactly the section text, no newline added) into outdir."""
+    try:
+        pr = json.loads(Path(pr_json).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise Fail(f"cannot read the release PR from gh ({e})", 1)
+    if not isinstance(pr, dict) or not isinstance(pr.get("body"), str):
+        raise Fail("gh gave no description for the release PR", 1)
+    oid = (pr.get("mergeCommit") or {}).get("oid")
+    if oid != sha:
+        raise Fail(f"release PR #{pr.get('number')} was merged as {str(oid)[:7]}, not HEAD {sha[:7]}", 1)
+    for key, text in card_sections(pr["body"]).items():
+        (Path(outdir) / f"{key}.txt").write_bytes(text.encode("utf-8"))
+    print(f"CARD_PR={q(str(pr.get('number')))}")
+
+
 # --- upload ------------------------------------------------------------------
 
 def credentials():
@@ -662,6 +771,8 @@ def main(argv):
         "asc-highest": (0, cmd_asc_highest),
         "asc-state": (1, lambda: cmd_asc_state(*args)),
         "asc-listed": (1, lambda: cmd_asc_listed(*args)),
+        "asc-version-state": (2, lambda: cmd_asc_version_state(*args)),
+        "card": (3, lambda: cmd_card(*args)),
         "kept-stale": (3, lambda: cmd_kept_stale(*args)),
         "creds-check": (0, cmd_creds_check),
         "upload": (1, lambda: cmd_upload(*args)),

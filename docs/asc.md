@@ -10,6 +10,22 @@ against Apple with an App Manager team key. Every write was checked against
 Apple's API documentation and the tests check the requests it builds, but the
 first live run of each write is still a test. Use `--dry-run` first.
 
+Which writes have run live (update this list after each first live run):
+
+| Write | Run live | Called by `bin/ship.sh --prepare` |
+| --- | --- | --- |
+| `create-version` | not yet | yes (`--step create-version`) |
+| `set-whats-new` | not yet | yes (`--step whats-new`) |
+| `attach-build` | not yet | yes (`--step attach-build`) |
+| `set-promo-text` | not yet | no |
+| `start-build` | not yet | no |
+| `submit` | not yet | never: submitting is Joe's click |
+| `achievements`, `leaderboards` | not yet | no |
+
+Each write's first live run is made on a real release, one at a time, with
+its output read before the next: `bin/ship.sh <repo> --prepare-only --step
+<step>` (`docs/ship.md`).
+
 ## One-time setup (Joe)
 
 The key must be a **team key** with the **App Manager** role. Only the
@@ -123,6 +139,20 @@ so a typo cannot become a half-made item.
   end, so the command sends nothing for that item, says "Skipped" with what
   it did not change, and exits 1.
 - **Apps in a Game Center group.** Refused; the items belong to the group.
+- **TestFlight "What to Test" (`set-what-to-test`).** Left out on
+  2026-12-16. Apple's API documentation confirms the endpoints and the
+  resource: `BetaBuildLocalization` (type `betaBuildLocalizations`,
+  attributes `locale` and `whatsNew`, the What to Test text), read with
+  `GET /v1/builds/{id}/betaBuildLocalizations`, created with
+  `POST /v1/betaBuildLocalizations` (`locale` required, relationship `build`)
+  and changed with `PATCH /v1/betaBuildLocalizations/{id}` (`whatsNew` only).
+  But neither the API documentation nor App Store Connect Help states the
+  field's length limit (Help gives 4000 for the App Store's What's New, not
+  for TestFlight's text), and a write must check the limit before any
+  request. Once the limit is confirmed (from Apple's documentation, or the
+  field in App Store Connect), the command is those three requests; until
+  then `bin/ship.sh --prepare` prints the Ship Card's What to Test for Joe
+  to paste.
 
 Unproven until a first live run, because Apple's documentation leaves them
 open: the inline `${new-version}` id used when creating a Game Center item

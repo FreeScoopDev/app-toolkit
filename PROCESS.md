@@ -211,6 +211,10 @@ ship.** Its description starts with a **Ship Card**:
   from Organizer and TestFlight, with what was done about each, or "nothing
   new since vX.Y".
 
+Note: `bin/ship.sh --prepare` reads two sections of the merged card by their
+headings, `What's New (App Store)` and `What to Test (TestFlight)`, each used
+exactly once and written as plain text (`docs/ship.md` has the exact format).
+
 After the release sync has made the Notion Releases row, Claude spawns the
 `help-drafter` agent with the app, repo path, version, release PR and that
 row's URL. It drafts the help changes the release needs into the Help Content

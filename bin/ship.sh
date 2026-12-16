@@ -17,13 +17,24 @@
 #                                           every check, tests, build, export;
 #                                           no App Store Connect call, keeps
 #                                           no .ipa, never uploads or tags
+#   ship.sh <repo> --prepare                a full ship, then the prepare
+#                                           stage: create the App Store
+#                                           version, set What's New from the
+#                                           release PR's Ship Card, attach
+#                                           the build. Never submits.
+#   ship.sh <repo> --prepare-only [--step S]  only the prepare stage, for a
+#                                           build already uploaded, VALID,
+#                                           and tagged on HEAD; --step runs
+#                                           one write: create-version,
+#                                           whats-new, or attach-build
 #
 # Stages, in order: preflight, tests, build, export, upload, verify, tag,
-# report. Each prints one line when it starts and one when it passes; the
-# first failure stops the run with one "ship: FAILED at <stage>: <reason>"
-# line and exit 1 (2 for a usage or app.json error). A run that ends with
-# exit 0 before its last line (DONE) is a failure too: macOS's bash 3.2 can
-# abort a script that way, and the EXIT trap turns it into a FAILED line.
+# prepare (only with --prepare or --prepare-only), report. Each prints one
+# line when it starts and one when it passes; the first failure stops the run
+# with one "ship: FAILED at <stage>: <reason>" line and exit 1 (2 for a usage
+# or app.json error). A run that ends with exit 0 before its last line (DONE)
+# is a failure too: macOS's bash 3.2 can abort a script that way, and the
+# EXIT trap turns it into a FAILED line.
 #
 # Per-app values come from the "ship" section of <repo>/.claude/app.json
 # (lib/ship.py checks it). The build backend is chosen by ship.engine and
@@ -48,7 +59,7 @@ SHIP_HOME=${SHIP_HOME:-"$HOME/Library/Caches/app-toolkit/ship"}
 LOCK_DIR=${SHIP_LOCK_DIR:-"$HOME/Library/Caches/app-toolkit"}
 VERIFY_INTERVAL=${SHIP_VERIFY_INTERVAL:-60}
 
-usage() { echo "usage: ship.sh <repo> [--no-upload | --upload-only <kept folder> | --verify-only | --rehearse]" >&2; exit 2; }
+usage() { echo "usage: ship.sh <repo> [--prepare | --no-upload | --upload-only <kept folder> | --verify-only | --rehearse | --prepare-only [--step create-version|whats-new|attach-build]]" >&2; exit 2; }
 
 # --- output ------------------------------------------------------------------
 STAGE=""
@@ -88,6 +99,95 @@ shippy_out() {
   printf '%s\n' "$out"
 }
 
+# --- prepare: App Store Connect writes ----------------------------------------------
+# Runs after the tag (or alone with --prepare-only). Each write goes through
+# asc.py with the everyday key (~/.config/asc/config.json, never
+# signing.json) and --yes, one at a time, in this order: create-version,
+# whats-new, attach-build. Each is safe to repeat: a version that exists, text
+# that already matches, and a build already attached are "already set". It
+# never submits for review: that is Joe's click, and nothing here calls
+# asc.py submit. (What to Test is not set: Apple's documentation gives no
+# length limit for it, so it is printed for Joe to paste; docs/ship.md.)
+PREPARE_DONE=""
+# prepare_die <step> <reason>: the upload, verify, and tag already happened.
+prepare_die() {
+  die "uploaded, verified, and tagged; prepare failed at $1: $2; run next: $PREPARE_CMD"
+}
+# asc_write <step> <asc.py args...>: one asc.py call; its output goes to
+# asc-<step>.log and its errors to asc-<step>.err, whose last line (asc.py's
+# reason, or App Store Connect's own) is the one-line reason on failure.
+asc_write() {
+  local step=$1; shift
+  local code=0
+  python3 "$ASC" "$@" >"$WORK/asc-$step.log" 2>"$WORK/asc-$step.err" || code=$?
+  if [ $code -ne 0 ]; then
+    local reason src="$WORK/asc-$step.err"
+    [ -s "$src" ] || src="$WORK/asc-$step.log"
+    reason=$(sed '/^[[:space:]]*$/d' "$src" | tail -n 1 | sed 's/^[[:space:]]*//')
+    prepare_die "$step" "${reason:-asc.py $1 exited $code}"
+  fi
+}
+# show_text <file>: the exact text, one "    | " line per line.
+show_text() { sed 's/^/    | /' "$1"; echo; }
+LOCALE_ARGS=()
+prepare_stage() {
+  stage prepare "App Store Connect, ${STEP:-every write}; never submits"
+  [ -n "$SHIP_LOCALE" ] && LOCALE_ARGS=(--locale "$SHIP_LOCALE")
+  local steps="create-version whats-new attach-build"
+  [ -n "$STEP" ] && steps=$STEP
+  local step
+  for step in $steps; do
+    case "$step" in
+      create-version)
+        local vout vstate
+        vout=$(python3 "$ASC" versions "$SHIP_BUNDLE_ID" 2>"$WORK/asc.err") \
+          || prepare_die create-version "could not list App Store versions: $(tail -n 1 "$WORK/asc.err")"
+        vstate=$("${SHIPPY[@]}" asc-version-state "$SRC_VERSION" IOS <<<"$vout" 2>"$WORK/asc.err") \
+          || prepare_die create-version "$(tail -n 1 "$WORK/asc.err")"
+        case "$vstate" in
+          NONE)
+            asc_write create-version create-version "$SHIP_BUNDLE_ID" "$SRC_VERSION" --yes
+            echo "ship: prepare: create-version: created version $SRC_VERSION" ;;
+          PREPARE_FOR_SUBMISSION | DEVELOPER_REJECTED | REJECTED | METADATA_REJECTED | INVALID_BINARY)
+            echo "ship: prepare: create-version: already set (version $SRC_VERSION exists, $vstate)" ;;
+          *) prepare_die create-version "version $SRC_VERSION is $vstate in App Store Connect; prepare only fills a version that is being prepared" ;;
+        esac
+        PREPARE_DONE="$PREPARE_DONE version $SRC_VERSION exists;" ;;
+      whats-new)
+        echo "ship: prepare: What's New, from release PR #$CARD_PR, exactly as it will be set:"
+        show_text "$CARD/whats-new.txt"
+        asc_write whats-new set-whats-new "$SHIP_BUNDLE_ID" "$SRC_VERSION" --file "$CARD/whats-new.txt" \
+          ${LOCALE_ARGS[@]+"${LOCALE_ARGS[@]}"} --yes
+        if grep -q 'already matches' "$WORK/asc-whats-new.log"; then
+          echo "ship: prepare: whats-new: already set"
+        else echo "ship: prepare: whats-new: set"; fi
+        PREPARE_DONE="$PREPARE_DONE What's New set from release PR #$CARD_PR;" ;;
+      attach-build)
+        asc_write attach-build attach-build "$SHIP_BUNDLE_ID" "$SRC_VERSION" --build "$SRC_BUILD" --yes
+        if grep -q 'is already attached' "$WORK/asc-attach-build.log"; then
+          echo "ship: prepare: attach-build: already set (build $SRC_BUILD)"
+        else echo "ship: prepare: attach-build: attached build $SRC_BUILD"; fi
+        PREPARE_DONE="$PREPARE_DONE build $SRC_BUILD attached;" ;;
+    esac
+  done
+  passed "${STEP:-create-version, whats-new, attach-build}"
+}
+# The block for Joe: what is filled in, what is his, and where.
+prepare_report() {
+  local link="https://appstoreconnect.apple.com/apps"
+  [ -n "$SHIP_APPLE_ID" ] && link="https://appstoreconnect.apple.com/apps/$SHIP_APPLE_ID/distribution/ios/version/inflight"
+  echo "ship: report: App Store Connect, $SHIP_APP $SRC_VERSION:"
+  echo "ship: report:   filled in:${PREPARE_DONE%;}"
+  if [ -n "$STEP" ]; then
+    echo "ship: report:   only --step $STEP ran; the other writes are still to run (--prepare-only, or one --step at a time)"
+  fi
+  echo "ship: report:   left for Joe: TestFlight -> build $SRC_BUILD -> Test Details -> What to Test: paste the Ship Card's text below (not set by this tool);"
+  echo "ship: report:   then review the version page, Add for Review, and Submit. Nothing was submitted."
+  echo "ship: report:   $link"
+  echo "ship: report: What to Test, from release PR #$CARD_PR:"
+  show_text "$CARD/what-to-test.txt"
+}
+
 # --- cleanup ---------------------------------------------------------------------
 # Runs on every exit. bash 3.2 (macOS's /bin/bash) aborts on an unbound
 # variable and the trap then sees status 0, so exit 0 counts as success only
@@ -114,6 +214,8 @@ trap 'exit 130' INT TERM HUP
 REPO_ARG=$1; shift
 MODE=full
 KEPT=""
+PREPARE=no
+STEP=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-upload) [ "$MODE" = full ] || usage; MODE=no-upload; shift ;;
@@ -122,9 +224,19 @@ while [ $# -gt 0 ]; do
     # A rehearsal is never combined with another mode: nothing it does may
     # lead to an upload.
     --rehearse) [ "$MODE" = full ] || usage; MODE=rehearse; shift ;;
+    # The prepare stage writes to App Store Connect: it runs only when asked,
+    # after a full ship (--prepare) or on its own (--prepare-only).
+    --prepare) [ "$PREPARE" = no ] || usage; PREPARE=yes; shift ;;
+    --prepare-only) [ "$MODE" = full ] || usage; MODE=prepare-only; shift ;;
+    --step) [ -z "$STEP" ] && [ $# -ge 2 ] || usage
+      case "$2" in create-version | whats-new | attach-build) STEP=$2 ;; *) usage ;; esac
+      shift 2 ;;
     *) usage ;;
   esac
 done
+# --prepare only on a full ship; --step only with --prepare-only.
+if [ "$PREPARE" = yes ] && [ "$MODE" != full ]; then usage; fi
+if [ -n "$STEP" ] && [ "$MODE" != prepare-only ]; then usage; fi
 [ -d "$REPO_ARG" ] || usage_die "$REPO_ARG is not a folder"
 REPO=$(cd "$REPO_ARG" && pwd)
 git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1 || usage_die "$REPO is not a git checkout"
@@ -134,6 +246,8 @@ if [ "$MODE" = upload-only ]; then
 fi
 # The command that finishes a run whose build reached App Store Connect.
 VERIFY_CMD=$(printf '%q ' "$TOOLKIT/bin/ship.sh" "$REPO" --verify-only); VERIFY_CMD=${VERIFY_CMD% }
+# The command that runs the prepare stage again (it is safe to re-run).
+PREPARE_CMD=$(printf '%q ' "$TOOLKIT/bin/ship.sh" "$REPO" --prepare-only ${STEP:+--step "$STEP"}); PREPARE_CMD=${PREPARE_CMD% }
 
 CONFIG_ERR=$(mktemp "${TMPDIR:-/tmp}/ship-config.XXXXXX")
 if ! CONFIG=$("${SHIPPY[@]}" config "$REPO" 2>"$CONFIG_ERR"); then
@@ -189,7 +303,7 @@ WORK=$(mktemp -d "$SHIP_HOME/run-$SHIP_APP.XXXXXX") || die "could not make a scr
 MARKER="$SHIP_HOME/upload-$SHIP_APP.json"
 
 # --- preflight --------------------------------------------------------------------
-stage preflight "$SHIP_APP, $MODE"
+stage preflight "$SHIP_APP, $MODE$([ "$PREPARE" = yes ] && echo ', then prepare')"
 g() { git -C "$REPO" --no-optional-locks "$@"; }
 STATUS=$(g status --porcelain) || die "could not read git status in $REPO"
 [ -z "$STATUS" ] || die "the tree at $REPO has uncommitted or untracked changes"
@@ -234,6 +348,19 @@ if [ "$MODE" = verify-only ]; then
   [ "$MARKER_COMMIT" = "$SHA" ] \
     || die "the last upload started was of commit ${MARKER_COMMIT:0:7}, but HEAD is ${SHA:0:7}; --verify-only only finishes that commit"
 fi
+if [ "$PREPARE" = yes ] || [ "$MODE" = prepare-only ]; then
+  # The text the prepare stage sets comes only from the merged release PR's
+  # Ship Card, read now so a card that does not parse stops the run before
+  # anything is built or uploaded. release-build-check.sh named the PR.
+  PR_NUM=$(sed -n 's/.*merge commit #\([0-9][0-9]*\)\..*/\1/p' <<<"$RC_OUT" | head -n 1)
+  [ -n "$PR_NUM" ] || die "could not tell which PR is the release PR from: $(head -n 1 <<<"$RC_OUT")"
+  SLUG=$(g remote get-url origin | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##') || die "could not read origin's URL"
+  CARD="$WORK/card"
+  mkdir -p "$CARD" || die "could not make $CARD"
+  gh pr view "$PR_NUM" --repo "$SLUG" --json number,body,mergeCommit >"$CARD/pr.json" 2>"$WORK/gh.err" \
+    || die "could not read release PR #$PR_NUM with gh: $(tail -n 1 "$WORK/gh.err")"
+  CARD_VARS=$(shippy_out card "$CARD/pr.json" "$SHA" "$CARD"); eval "$CARD_VARS"
+fi
 if [ "$MODE" != no-upload ] && [ "$MODE" != rehearse ]; then
   shippy_out creds-check >/dev/null
 fi
@@ -255,9 +382,17 @@ if [ -n "$HIGHEST" ]; then
     rm -rf -- "$d" || die "could not delete $d"
   done <<<"$STALE"
 fi
-if [ "$MODE" = verify-only ]; then
+if [ "$MODE" = verify-only ] || [ "$MODE" = prepare-only ]; then
   # The build went up in an earlier run: it must be there, not above it.
   shippy_out asc-listed "$SRC_BUILD" <<<"$ASC_OUT" >/dev/null
+  if [ "$MODE" = prepare-only ]; then
+    BSTATE=$(shippy_out asc-state "$SRC_BUILD" <<<"$ASC_OUT")
+    [ "$BSTATE" = VALID ] || die "App Store Connect lists build $SRC_BUILD as $BSTATE, not VALID; --prepare-only is for a build that is uploaded and VALID"
+    TREMOTE=$(g ls-remote origin "refs/tags/v$SRC_VERSION" "refs/tags/v$SRC_VERSION^{}" 2>/dev/null) || die "could not read tags from origin"
+    TAT=$(awk '/\^\{\}$/ {print $1}' <<<"$TREMOTE")
+    [ -n "$TAT" ] || TAT=$(awk 'NR == 1 {print $1}' <<<"$TREMOTE")
+    [ "$TAT" = "$SHA" ] || die "v$SRC_VERSION is ${TAT:+on ${TAT:0:7}, not on HEAD ${SHA:0:7}}${TAT:-not on origin}; --prepare-only is for a build shipped and tagged from HEAD"
+  fi
 elif [ "$MODE" != rehearse ] && [ -n "$HIGHEST" ]; then
   "${SHIPPY[@]}" build-gt "$SRC_BUILD" "$HIGHEST" \
     || die "build $SRC_BUILD is not higher than $HIGHEST, the highest App Store Connect holds; bump it in the release PR"
@@ -279,6 +414,10 @@ elif [ "$MODE" = verify-only ]; then
   skipped tests "--verify-only: build $SRC_BUILD is already in App Store Connect"
   skipped build "--verify-only"
   skipped export "--verify-only"
+elif [ "$MODE" = prepare-only ]; then
+  for s in tests build export upload verify tag; do
+    skipped $s "--prepare-only: build $SRC_BUILD is uploaded, VALID, and tagged v$SRC_VERSION"
+  done
 else
   stage tests "${SHIP_TEST_CMD[*]}"
   # A private copy of the commit, so nothing uncommitted can ride along and
@@ -371,7 +510,7 @@ PLIST
   passed "$IPA_DIR/$IPA_NAME; $SIGNED_BY"
 fi
 
-if [ "$MODE" != verify-only ]; then
+if [ "$MODE" != verify-only ] && [ "$MODE" != prepare-only ]; then
   SIZE=$(wc -c <"$IPA_DIR/$IPA_NAME" | tr -d ' ') || die "could not read the size of $IPA_DIR/$IPA_NAME"
 fi
 
@@ -381,6 +520,14 @@ if [ "$MODE" = no-upload ]; then
   skipped tag "--no-upload: tagged when this build is uploaded"
   echo "ship: report: $SHIP_APP $SRC_VERSION ($SRC_BUILD), commit ${SHA:0:7}, .ipa $(size_mb "$SIZE"), NOT uploaded"
   echo "ship: report: kept $IPA_DIR/$IPA_NAME; upload it with: ship.sh $REPO --upload-only $IPA_DIR"
+  DONE=yes
+  exit 0
+fi
+
+if [ "$MODE" = prepare-only ]; then
+  prepare_stage
+  echo "ship: report: $SHIP_APP $SRC_VERSION ($SRC_BUILD), commit ${SHA:0:7}, uploaded earlier, VALID, tagged v$SRC_VERSION (--prepare-only)"
+  prepare_report
   DONE=yes
   exit 0
 fi
@@ -445,6 +592,11 @@ g fetch -q origin "+refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null || echo "ship: no
 rm -f -- "$MARKER" || die "$TAG is pushed, but the upload marker $MARKER could not be deleted"
 passed "$NOTE"
 
+# --- prepare ---------------------------------------------------------------------------------------
+if [ "$PREPARE" = yes ]; then
+  prepare_stage
+fi
+
 # --- report --------------------------------------------------------------------------------------
 if [ "$MODE" = verify-only ]; then
   echo "ship: report: $SHIP_APP $SRC_VERSION ($SRC_BUILD), commit ${SHA:0:7}, uploaded earlier, VALID, tagged $TAG (--verify-only)"
@@ -457,4 +609,5 @@ if [ "$MODE" = upload-only ]; then
 fi
 # (A --verify-only run has no kept folder of its build left by now: App Store
 # Connect lists that build, so the startup sweep deleted it.)
+[ "$PREPARE" = yes ] && prepare_report
 DONE=yes
