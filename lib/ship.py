@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Helpers for bin/ship.sh: config, Godot source files, checks, the kept-build
-manifest, App Store Connect build lists, and the upload.
+"""Helpers for bin/ship.sh: config, Godot source files, Xcode projects, checks,
+the kept-build manifest, App Store Connect build lists, the archive and export
+(Xcode backend), and the upload.
 
 Usage: ship.py <command> [args]   (bin/ship.sh is the only caller)
 
@@ -10,9 +11,9 @@ assignments quote every value, so nothing read from a repo can run as a
 command when ship.sh evals it.
 
 Credentials are read the way bin/asc.py reads them (its load_credentials), and
-only inside this process: they are never printed, never put in the
-environment of anything but altool, and every value is scrubbed from the
-tool output this prints.
+only inside this process: they are never printed, never passed to anything
+but altool (the upload) and xcodebuild (the archive and the export), and
+every value is scrubbed from the tool output this prints.
 """
 import datetime
 import hashlib
@@ -31,10 +32,15 @@ from pathlib import Path
 
 TOOLKIT = Path(__file__).resolve().parent.parent
 ENGINES = ("godot", "xcode")
-SHIP_KEYS = {"engine", "teamId", "bundleId", "testCommand", "verifyTimeoutMinutes", "godot", "appleId", "locale"}
+SHIP_KEYS = {"engine", "teamId", "bundleId", "testCommand", "verifyTimeoutMinutes", "godot", "xcode", "appleId",
+             "locale"}
 GODOT_KEYS = {"preset", "exportName", "minIOS", "prepare", "editorPlugins", "requiredInProject",
               "packForbidden", "iap"}
 IAP_KEYS = {"shopFile", "build", "presetOptions", "requiredInProject", "marker"}
+XCODE_KEYS = {"project", "workspace", "scheme", "appTarget", "versionFile", "versionKey", "buildKey", "preflight"}
+XCODE_PREFLIGHT_KEYS = {"command", "ifExists", "requiredIfChanged"}
+# The only {words} a preflight command may hold; bin/ship.sh replaces them.
+XCODE_TOKENS = {"{commit}", "{toolkit}"}
 # Files only GUT ships with; game code and project settings may name
 # "addons/gut/" itself, so that string alone proves nothing.
 PACK_FORBIDDEN_DEFAULT = ["addons/gut/GutScene"]
@@ -128,6 +134,13 @@ def cmd_config(repo):
     out = [f"SHIP_APP={q(_str(cfg, 'app', ''))}", f"SHIP_ENGINE={q(engine)}", f"SHIP_TEAM_ID={q(team)}",
            f"SHIP_BUNDLE_ID={q(bundle)}", shell_array("SHIP_TEST_CMD", test),
            f"SHIP_VERIFY_TIMEOUT_MINUTES={timeout}", f"SHIP_APPLE_ID={q(apple_id)}", f"SHIP_LOCALE={q(locale)}"]
+    # Each engine's section only with its own engine: a leftover one would
+    # look configured and be ignored.
+    for other in ENGINES:
+        if other != engine and other in ship:
+            raise Fail(f"app.json: ship.{other} is only for engine {other}, and ship.engine is {engine}")
+    if engine == "xcode":
+        out += xcode_config(cfg, ship)
     if engine == "godot":
         g = ship.get("godot")
         if not isinstance(g, dict):
@@ -173,6 +186,658 @@ def cmd_config(repo):
             out += [shell_array("SHIP_IAP_OPTIONS", options), shell_array("SHIP_IAP_REQUIRED", req),
                     f"SHIP_IAP_MARKER={q(_str(iap, 'marker', 'ship.godot.iap.'))}"]
     print("\n".join(out))
+
+
+def _relpath(v, key, suffix=None):
+    """A path inside the repo: relative, no "..", no odd characters."""
+    if (not re.fullmatch(r"[A-Za-z0-9 _.+/-]+", v) or v.startswith("/") or ".." in v.split("/")
+            or (suffix and not v.endswith(suffix))):
+        raise Fail(f"app.json: ship.xcode.{key} must be a path inside the repo"
+                   + (f" ending in {suffix}" if suffix else ""))
+    return v
+
+
+def xcode_config(cfg, ship):
+    x = ship.get("xcode")
+    if not isinstance(x, dict):
+        raise Fail("app.json: ship.xcode must be an object for engine xcode")
+    _unknown(x, XCODE_KEYS, "ship.xcode")
+    project = _relpath(_str(x, "project", "ship.xcode.", cfg.get("project")), "project", ".xcodeproj")
+    workspace = ""
+    if "workspace" in x:
+        workspace = _relpath(_str(x, "workspace", "ship.xcode."), "workspace", ".xcworkspace")
+    scheme = _str(x, "scheme", "ship.xcode.", cfg.get("scheme"))
+    target = _str(x, "appTarget", "ship.xcode.", scheme)
+    vfile = _relpath(_str(x, "versionFile", "ship.xcode.", cfg.get("versionSource")), "versionFile", ".xcconfig")
+    keys = []
+    for key, default in (("versionKey", "MARKETING_VERSION"), ("buildKey", "CURRENT_PROJECT_VERSION")):
+        v = _str(x, key, "ship.xcode.", default)
+        if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", v):
+            raise Fail(f"app.json: ship.xcode.{key} must be a build setting name like {default}")
+        keys.append(v)
+    if keys[0] == keys[1]:
+        raise Fail("app.json: ship.xcode.versionKey and buildKey must differ")
+    raw = x.get("preflight", [])
+    if not isinstance(raw, list):
+        raise Fail("app.json: ship.xcode.preflight must be a list")
+    out = [f"SHIP_XC_PROJECT={q(project)}", f"SHIP_XC_WORKSPACE={q(workspace)}", f"SHIP_XC_SCHEME={q(scheme)}",
+           f"SHIP_XC_APP_TARGET={q(target)}", f"SHIP_XC_VERSION_FILE={q(vfile)}",
+           f"SHIP_XC_VERSION_KEY={q(keys[0])}", f"SHIP_XC_BUILD_KEY={q(keys[1])}",
+           f"SHIP_XC_PREFLIGHT_COUNT={len(raw)}"]
+    for i, item in enumerate(raw):
+        where = f"ship.xcode.preflight[{i}]"
+        cond = ""
+        req = []
+        if isinstance(item, dict):
+            _unknown(item, XCODE_PREFLIGHT_KEYS, where)
+            cmd = item.get("command")
+            if "ifExists" in item:
+                c = item["ifExists"]
+                if not isinstance(c, str) or not c:
+                    raise Fail(f"app.json: {where}.ifExists must be a path inside the repo")
+                cond = _relpath(c, "preflight[].ifExists")
+            if "requiredIfChanged" in item:
+                if not cond:
+                    raise Fail(f"app.json: {where}.requiredIfChanged needs ifExists (it says when the missing "
+                               "file is an error instead of a skip)")
+                req = item["requiredIfChanged"]
+                if not isinstance(req, list) or not req or not all(isinstance(g, str) and g for g in req):
+                    raise Fail(f"app.json: {where}.requiredIfChanged must be a non-empty list of path globs")
+                for g in req:
+                    if (not re.fullmatch(r"[A-Za-z0-9 _.+/*?\[\]!-]+", g) or g.startswith("/")
+                            or ".." in g.split("/")):
+                        raise Fail(f"app.json: {where}.requiredIfChanged: {g!r} must be a path glob inside the repo")
+        else:
+            cmd = item
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(a, str) and a for a in cmd):
+            raise Fail(f"app.json: {where} must be a command (a list of strings) or "
+                       '{"command": [...], "ifExists": "<path>", "requiredIfChanged": ["<glob>", ...]}')
+        for a in cmd:
+            for tok in re.findall(r"\{[A-Za-z_]+\}", a):
+                if tok not in XCODE_TOKENS:
+                    raise Fail(f"app.json: {where} uses {tok}; only {', '.join(sorted(XCODE_TOKENS))} are replaced")
+        out += [shell_array(f"SHIP_XC_PREFLIGHT_{i}", cmd), f"SHIP_XC_PREFLIGHT_IF_{i}={q(cond)}",
+                shell_array(f"SHIP_XC_PREFLIGHT_REQ_{i}", req)]
+    return out
+
+
+# --- requiredIfChanged: files changed since the last release -------------------
+# A preflight command with ifExists is skipped when its file is not in the
+# commit; requiredIfChanged turns that skip into a failure when files matching
+# its globs changed since the previous release (the newest v* tag that is an
+# ancestor of HEAD, not counting a tag on HEAD itself). With no such tag every
+# matching file counts as changed.
+
+def glob_regex(pattern):
+    """A path glob as a regex: * and ? never cross "/", ** crosses any number
+    of folders ("a/**/b" matches a/b and a/x/y/b; "a/**" everything under a)."""
+    out, i, n = [], 0, len(pattern)
+    while i < n:
+        if pattern.startswith("**/", i):
+            out.append(r"(?:[^/]+/)*")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(r".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append(r"[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append(r"[^/]")
+            i += 1
+        elif pattern[i] == "[":
+            j = pattern.find("]", i + 1)
+            if j < 0:
+                raise Fail(f"requiredIfChanged: {pattern!r} has a [ with no ]", 2)
+            body = pattern[i + 1:j]
+            # app.json allows only letters, digits, and " _.+/!-" in a glob.
+            out.append("[" + ("^" + body[1:] if body.startswith("!") else body) + "]")
+            i = j + 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out))
+
+
+def _git(repo, *args):
+    r = subprocess.run(["git", "-C", repo, "--no-optional-locks", "-c", "core.quotePath=false", *args],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        last = (r.stderr or "").strip().splitlines()[-1:] or ["no message"]
+        raise Fail(f"git {' '.join(args[:2])} failed in {repo}: {last[0]}", 1)
+    return r.stdout
+
+
+def cmd_changed_since_release(repo, sha, globs):
+    """Prints CHG_BASE (the previous release tag, or empty when there is
+    none) and CHG_COUNT (how many files matching globs differ between it and
+    sha; with no tag, how many matching files sha holds, all counted as
+    changed)."""
+    if not globs:
+        raise Fail("changed-since-release: no globs given")
+    regexes = [glob_regex(g) for g in globs]
+    head = _git(repo, "rev-parse", f"{sha}^{{commit}}").strip()
+    base = ""
+    for tag in _git(repo, "tag", "--merged", head, "--list", "v*", "--sort=-v:refname").split():
+        if _git(repo, "rev-parse", f"{tag}^{{commit}}").strip() != head:
+            base = tag
+            break
+    if base:
+        files = _git(repo, "diff", "--name-only", "--no-renames", base, head).splitlines()
+    else:
+        files = _git(repo, "ls-tree", "-r", "--name-only", head).splitlines()
+    count = sum(1 for f in files if f and any(r.fullmatch(f) for r in regexes))
+    print(f"CHG_BASE={q(base)}")
+    print(f"CHG_COUNT={count}")
+
+
+# --- Xcode projects ----------------------------------------------------------
+# The Xcode backend reads the project itself (project.pbxproj, an old-style
+# ASCII property list, and the .xcconfig files its configurations are based
+# on) rather than asking xcodebuild, so every check runs on Linux in CI and
+# before anything is built. A setting is resolved the way Xcode resolves it:
+# the target's configuration, the target's .xcconfig, the project's
+# configuration, the project's .xcconfig; "$(inherited)" goes one level up.
+# Anything it cannot resolve for certain (another $(VARIABLE), a conditional
+# setting such as KEY[sdk=iphoneos*]) stops the run: a check that guessed
+# would be worse than none.
+
+TEST_PRODUCTS = ("com.apple.product-type.bundle.unit-test", "com.apple.product-type.bundle.ui-testing")
+# Products that never carry the app's version: libraries, frameworks (which
+# may have their own), plain bundles, command-line tools.
+NOT_SHIPPED = re.compile(r"\.(library\.|framework|bundle$|tool$)|bundle\.(unit-test|ui-testing)$")
+
+
+def parse_openstep(text):
+    """A parser for the old-style (OpenStep) property list project.pbxproj is."""
+    i, n = 0, len(text)
+
+    def skip():
+        nonlocal i
+        while i < n:
+            if text[i].isspace():
+                i += 1
+            elif text.startswith("//", i):
+                j = text.find("\n", i)
+                i = n if j < 0 else j + 1
+            elif text.startswith("/*", i):
+                j = text.find("*/", i + 2)
+                if j < 0:
+                    raise Fail("project.pbxproj: a comment never ends", 1)
+                i = j + 2
+            else:
+                return
+
+    def string():
+        nonlocal i
+        if text[i] == '"':
+            i += 1
+            buf = []
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n:
+                    c = text[i + 1]
+                    buf.append({"n": "\n", "t": "\t", "r": "\r"}.get(c, c))
+                    i += 2
+                else:
+                    buf.append(text[i])
+                    i += 1
+            if i >= n:
+                raise Fail("project.pbxproj: a quoted string never ends", 1)
+            i += 1
+            return "".join(buf)
+        m = re.compile(r"[A-Za-z0-9_$/:.\-+]+").match(text, i)
+        if not m:
+            raise Fail(f"project.pbxproj: unexpected {text[i:i + 20]!r}", 1)
+        i = m.end()
+        return m.group(0)
+
+    def value():
+        nonlocal i
+        skip()
+        if i >= n:
+            raise Fail("project.pbxproj ends too early", 1)
+        if text[i] == "{":
+            i += 1
+            d = {}
+            while True:
+                skip()
+                if i < n and text[i] == "}":
+                    i += 1
+                    return d
+                k = string()
+                skip()
+                if i >= n or text[i] != "=":
+                    raise Fail(f"project.pbxproj: no '=' after {k!r}", 1)
+                i += 1
+                d[k] = value()
+                skip()
+                if i >= n or text[i] != ";":
+                    raise Fail(f"project.pbxproj: no ';' after the value of {k!r}", 1)
+                i += 1
+        if text[i] == "(":
+            i += 1
+            a = []
+            while True:
+                skip()
+                if i < n and text[i] == ")":
+                    i += 1
+                    return a
+                a.append(value())
+                skip()
+                if i < n and text[i] == ",":
+                    i += 1
+                elif i < n and text[i] != ")":
+                    raise Fail("project.pbxproj: no ',' between list items", 1)
+        return string()
+
+    root = value()
+    skip()
+    if i != n or not isinstance(root, dict):
+        raise Fail("project.pbxproj: not one property list", 1)
+    return root
+
+
+def parse_xcconfig(path, seen=None):
+    """{KEY: value} from an .xcconfig, #include files read in place (later
+    lines win; a later $(inherited) is the earlier value). A conditional
+    setting is kept under its full name (KEY[sdk=...]), so the caller can
+    refuse it."""
+    seen = seen or set()
+    real = os.path.realpath(path)
+    if real in seen:
+        raise Fail(f"{os.path.basename(path)} includes itself", 1)
+    seen.add(real)
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Fail(f"cannot read {os.path.basename(path)} ({e})", 1)
+    out = {}
+    for line in lines:
+        s = line.split("//", 1)[0].strip().rstrip(";").strip()
+        if not s:
+            continue
+        m = re.fullmatch(r'#include(\?)?\s+"([^"]+)"', s)
+        if m:
+            inc = os.path.join(os.path.dirname(path), m.group(2))
+            if os.path.exists(inc) or not m.group(1):
+                out.update(parse_xcconfig(inc, seen))
+            continue
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])*)\s*=\s*(.*)", s)
+        if m:
+            key, v = m.group(1), m.group(2).strip()
+            # As Xcode does: $(inherited) in a later line of an .xcconfig is
+            # the value an earlier line or #include set for the same key.
+            # With none earlier it stays, and means the next level up.
+            if key in out:
+                v = v.replace("$(inherited)", out[key]).replace("${inherited}", out[key])
+            out[key] = v
+    return out
+
+
+class XcodeProject:
+    def __init__(self, root, project):
+        self.root = Path(root)
+        self.srcroot = (self.root / project).parent
+        pbx = self.root / project / "project.pbxproj"
+        try:
+            text = pbx.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            raise Fail(f"cannot read {project}/project.pbxproj ({e})", 1)
+        doc = parse_openstep(text)
+        try:
+            self.objects = doc["objects"]
+            self.project = self.objects[doc["rootObject"]]
+            self.project_configs = self._configs(self.project)
+            self.targets = {}
+            for tid in self.project["targets"]:
+                t = self.objects[tid]
+                if t.get("isa") == "PBXNativeTarget":
+                    self.targets[t["name"]] = t
+        except (KeyError, TypeError) as e:
+            raise Fail(f"{project}/project.pbxproj is not laid out as Xcode writes it (no {e})", 1)
+        self.parents = {}
+        for oid, o in self.objects.items():
+            if isinstance(o, dict):
+                for child in o.get("children", []) if o.get("isa") in ("PBXGroup", "PBXVariantGroup") else []:
+                    self.parents[child] = oid
+        self._xcconfigs = {}
+
+    def _configs(self, owner):
+        lst = self.objects[owner["buildConfigurationList"]]
+        return {self.objects[c]["name"]: self.objects[c] for c in lst["buildConfigurations"]}
+
+    def path_of(self, oid):
+        """The file or group's path, made from its groups' paths."""
+        parts = []
+        while oid is not None:
+            o = self.objects.get(oid, {})
+            tree = o.get("sourceTree", "<group>")
+            if o.get("path"):
+                parts.append(o["path"])
+            if tree == "SOURCE_ROOT":
+                break
+            if tree not in ("<group>",):
+                raise Fail(f"{o.get('path', oid)} is not inside the project folder (sourceTree {tree})", 1)
+            oid = self.parents.get(oid)
+        return self.srcroot.joinpath(*reversed(parts))
+
+    def xcconfig(self, config):
+        if "baseConfigurationReference" in config:
+            path = self.path_of(config["baseConfigurationReference"])
+        elif "baseConfigurationReferenceAnchor" in config:
+            path = self.path_of(config["baseConfigurationReferenceAnchor"]) / config.get(
+                "baseConfigurationReferenceRelativePath", "")
+        else:
+            return {}
+        key = str(path)
+        if key not in self._xcconfigs:
+            self._xcconfigs[key] = parse_xcconfig(path)
+        return self._xcconfigs[key]
+
+    def setting(self, target, config_name, key):
+        """The value of key for target in that configuration, or None; a
+        conditional variant or an unresolvable reference stops the run."""
+        tconfig = self._configs(target)[config_name]
+        pconfig = self.project_configs.get(config_name, {})
+        levels = [("target settings", tconfig.get("buildSettings", {})), ("target .xcconfig", self.xcconfig(tconfig)),
+                  ("project settings", pconfig.get("buildSettings", {})), ("project .xcconfig", self.xcconfig(pconfig))]
+        for where, settings in levels:
+            cond = [k for k in settings if k.startswith(key + "[")]
+            if cond:
+                raise Fail(f"target {target['name']} ({config_name}) sets {cond[0]} in its {where}: a conditional "
+                           f"{key} is not supported here; set it once, unconditionally", 1)
+            v = settings.get(key)
+            if v is None:
+                continue
+            v = str(v).strip()
+            if v in ("$(inherited)", "${inherited}"):
+                continue
+            if "$(" in v or "${" in v:
+                raise Fail(f"target {target['name']} ({config_name}) sets {key} = {v} in its {where}; "
+                           "only a plain value can be checked", 1)
+            return v
+        return None
+
+    def shipped(self, app_target):
+        """The app target first, then every other target that ships in it."""
+        if app_target not in self.targets:
+            raise Fail(f"the project has no target named {app_target!r} (ship.xcode.appTarget)", 1)
+        app = self.targets[app_target]
+        if app.get("productType") != "com.apple.product-type.application":
+            raise Fail(f"target {app_target} is not an application ({app.get('productType')})", 1)
+        rest = [t for n, t in sorted(self.targets.items())
+                if n != app_target and not NOT_SHIPPED.search(t.get("productType", ""))]
+        return [app] + rest
+
+    def info_plist(self, target, config_name):
+        rel = self.setting(target, config_name, "INFOPLIST_FILE")
+        if not rel:
+            return None, {}
+        path = self.srcroot / rel
+        try:
+            with open(path, "rb") as f:
+                return path, plistlib.load(f)
+        except (OSError, plistlib.InvalidFileException, ValueError) as e:
+            raise Fail(f"cannot read {rel}, target {target['name']}'s Info.plist ({e})", 1)
+
+    def folders(self, target):
+        """Where the target's files are: its synchronized folders (with the
+        files excluded from it), and its classic resource files."""
+        out = []
+        for gid in target.get("fileSystemSynchronizedGroups", []):
+            g = self.objects[gid]
+            excluded = set()
+            for eid in g.get("exceptions", []):
+                e = self.objects.get(eid, {})
+                if e.get("target") == self._id(target):
+                    excluded.update(e.get("membershipExceptions", []))
+            out.append((self.path_of(gid), excluded))
+        for pid in target.get("buildPhases", []):
+            phase = self.objects.get(pid, {})
+            if phase.get("isa") == "PBXResourcesBuildPhase":
+                for bid in phase.get("files", []):
+                    ref = self.objects.get(bid, {}).get("fileRef")
+                    if ref in self.objects:
+                        out.append((self.path_of(ref), set()))
+        return out
+
+    def _id(self, target):
+        return next(k for k, v in self.objects.items() if v is target)
+
+    def find(self, target, test):
+        """Files of the target (by its folders) whose path test() accepts."""
+        found = []
+        for base, excluded in self.folders(target):
+            if base.is_file():
+                if test(base):
+                    found.append(base)
+                continue
+            for d, dirs, files in os.walk(base):
+                dirs.sort()
+                for f in sorted(files) + sorted(dirs):
+                    p = Path(d) / f
+                    if os.path.relpath(p, base) not in excluded and test(p):
+                        found.append(p)
+        return found
+
+
+VERSION_RE = re.compile(r"\d+(\.\d+){0,2}")
+
+
+def cmd_xcode_source(root, project, vfile, vkey, bkey, app_target):
+    """Version and build from the version file, and the same in every
+    configuration of every target that ships in the app (the app and each
+    extension: App Store Connect refuses an upload whose extensions differ),
+    and in any Info.plist that writes them out. Prints SRC_VERSION, SRC_BUILD,
+    SRC_BUNDLE_ID and SRC_TEAM_ID (the app target's, Release), SRC_TARGETS."""
+    path = Path(root) / vfile
+    if not path.is_file():
+        raise Fail(f"version missing: no {vfile} (ship.xcode.versionFile)", 1)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Fail(f"cannot read {vfile} ({e})", 1)
+    found = {}
+    for line in lines:
+        s = line.split("//", 1)[0].strip().rstrip(";").strip()
+        m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?)\s*=\s*(.*)", s)
+        if m and (m.group(1).split("[")[0] in (vkey, bkey)):
+            found.setdefault(m.group(1), []).append(m.group(2).strip())
+    for key in found:
+        if "[" in key:
+            raise Fail(f"{vfile} sets {key}: a conditional version or build is not supported here", 1)
+    for key, what in ((vkey, "version"), (bkey, "build")):
+        vals = found.get(key, [])
+        if len(vals) > 1:
+            raise Fail(f"{what} mismatch: {vfile} sets {key} {len(vals)} times ({', '.join(vals)})", 1)
+        if not vals or not vals[0]:
+            raise Fail(f"{what} missing: no {key} in {vfile}", 1)
+    version, build = found[vkey][0], found[bkey][0]
+    if not VERSION_RE.fullmatch(version):
+        raise Fail(f"version {version!r} in {vfile} is not a version like 2.1.0 (one to three whole numbers)", 1)
+    if not re.fullmatch(r"\d+", build):
+        raise Fail(f"build {build!r} in {vfile} is not a whole number", 1)
+    xp = XcodeProject(root, project)
+    targets = xp.shipped(app_target)
+    for t in targets:
+        for config in sorted(xp._configs(t)):
+            for key, want, what in ((vkey, version, "version"), (bkey, build, "build")):
+                got = xp.setting(t, config, key)
+                if got is None:
+                    raise Fail(f"{what} missing: target {t['name']} ({config}) has no {key}; is its configuration "
+                               f"based on {vfile}?", 1)
+                if got != want:
+                    raise Fail(f"{what} mismatch: target {t['name']} ({config}) has {key} {got}, "
+                               f"{vfile} says {want}", 1)
+            plist_path, plist = xp.info_plist(t, config)
+            for pkey, key, want, what in (("CFBundleShortVersionString", vkey, version, "version"),
+                                          ("CFBundleVersion", bkey, build, "build")):
+                if pkey in plist and str(plist[pkey]) not in (f"$({key})", "${" + key + "}", want):
+                    raise Fail(f"{what} mismatch: {os.path.relpath(plist_path, root)} (target {t['name']}) "
+                               f"has {pkey} {plist[pkey]}, {vfile} says {want}", 1)
+    app = targets[0]
+    print("\n".join([
+        f"SRC_VERSION={q(version)}", f"SRC_BUILD={q(build)}",
+        f"SRC_BUNDLE_ID={q(xp.setting(app, 'Release', 'PRODUCT_BUNDLE_IDENTIFIER') or '')}",
+        f"SRC_TEAM_ID={q(xp.setting(app, 'Release', 'DEVELOPMENT_TEAM') or '')}",
+        f"SRC_TARGETS={q(' '.join(t['name'] for t in targets))}",
+    ]))
+
+
+def check_privacy_manifest(path):
+    """A privacy manifest that can be read, with a reason for every
+    required-reason API it lists (what an app's own manifest must hold; what
+    it collects is the app's to declare)."""
+    try:
+        with open(path, "rb") as f:
+            doc = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException, ValueError) as e:
+        raise Fail(f"privacy manifest unreadable ({e})", 1)
+    if not isinstance(doc, dict):
+        raise Fail("privacy manifest is not a dictionary", 1)
+    for entry in doc.get("NSPrivacyAccessedAPITypes", []):
+        if not isinstance(entry, dict) or not entry.get("NSPrivacyAccessedAPITypeReasons"):
+            api = entry.get("NSPrivacyAccessedAPIType", "?") if isinstance(entry, dict) else "?"
+            raise Fail(f"privacy manifest lists {api} with no reason", 1)
+
+
+def cmd_xcode_check(root, project, app_target, bundle, team):
+    """The checks on the project that are not version or build: every shipped
+    target's team and bundle id, ITSAppUsesNonExemptEncryption NO, the app's
+    privacy manifest, and its 1024 App Store icon without alpha."""
+    xp = XcodeProject(root, project)
+    targets = xp.shipped(app_target)
+    app = targets[0]
+    for t in targets:
+        got = xp.setting(t, "Release", "DEVELOPMENT_TEAM")
+        if got != team:
+            raise Fail(f"target {t['name']} (Release) has team {got or 'none'}, app.json ship.teamId differs", 1)
+        if t is not app:
+            bid = xp.setting(t, "Release", "PRODUCT_BUNDLE_IDENTIFIER") or ""
+            if not bid.startswith(bundle + "."):
+                raise Fail(f"target {t['name']} (Release) has bundle id {bid or 'none'}, which is not under "
+                           f"{bundle}; App Store Connect refuses it", 1)
+    # Export compliance: the generated Info.plist's build setting (when Xcode
+    # generates one) and the Info.plist file's own key; each present must be
+    # NO, and at least one must be there.
+    seen = []
+    if (xp.setting(app, "Release", "GENERATE_INFOPLIST_FILE") or "").upper() == "YES":
+        v = xp.setting(app, "Release", "INFOPLIST_KEY_ITSAppUsesNonExemptEncryption")
+        if v is not None:
+            seen.append(("the build setting INFOPLIST_KEY_ITSAppUsesNonExemptEncryption", v.upper() == "NO"))
+    plist_path, plist = xp.info_plist(app, "Release")
+    if "ITSAppUsesNonExemptEncryption" in plist:
+        seen.append((os.path.relpath(plist_path, root), plist["ITSAppUsesNonExemptEncryption"] is False))
+    if not seen:
+        raise Fail(f"ITSAppUsesNonExemptEncryption is not set for target {app_target} (Release): set the build "
+                   "setting INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO, or the Info.plist key to NO", 1)
+    for where, is_no in seen:
+        if not is_no:
+            raise Fail(f"ITSAppUsesNonExemptEncryption isn't NO in {where} (target {app_target})", 1)
+    # The privacy manifest: exactly one in the app target.
+    manifests = xp.find(app, lambda p: p.name == "PrivacyInfo.xcprivacy" and p.is_file())
+    if len(manifests) != 1:
+        raise Fail(f"target {app_target} has {len(manifests)} privacy manifests (PrivacyInfo.xcprivacy); "
+                   "App Store Connect needs one", 1)
+    check_privacy_manifest(manifests[0])
+    # The App Store icon: the 1024 image with no appearance (the dark and
+    # tinted ones may be transparent) must have no alpha channel.
+    name = xp.setting(app, "Release", "ASSETCATALOG_COMPILER_APPICON_NAME") or "AppIcon"
+    sets = xp.find(app, lambda p: p.name == f"{name}.appiconset" and p.parent.suffix == ".xcassets")
+    composer = xp.find(app, lambda p: p.name == f"{name}.icon")
+    if len(sets) > 1:
+        raise Fail(f"target {app_target} has {len(sets)} {name}.appiconset folders", 1)
+    if not sets:
+        if composer:
+            print(f"icon: {name}.icon (Icon Composer) is not checked here")
+            return
+        raise Fail(f"target {app_target} has no {name}.appiconset (ASSETCATALOG_COMPILER_APPICON_NAME)", 1)
+    try:
+        images = json.loads((sets[0] / "Contents.json").read_text(encoding="utf-8")).get("images", [])
+    except (OSError, ValueError, AttributeError) as e:
+        raise Fail(f"cannot read {name}.appiconset/Contents.json ({e})", 1)
+    big = [i for i in images if isinstance(i, dict) and i.get("size") == "1024x1024" and not i.get("appearances")
+           and i.get("filename")]
+    if not big:
+        raise Fail(f"{name}.appiconset has no 1024x1024 image", 1)
+    for image in big:
+        if cmd_png_alpha(str(sets[0] / image["filename"])) != 0:
+            raise Fail(f"the 1024 icon {image['filename']} has an alpha channel; App Store Connect refuses it", 1)
+    print(f"icon: {name}.appiconset, {len(big)} 1024 image(s) without alpha")
+
+
+def cmd_xcode_ipa(ipa, version, build):
+    """The exported .ipa: every app and extension inside the app carries the
+    app's version and build, the app's Info.plist says
+    ITSAppUsesNonExemptEncryption NO, the app holds its privacy manifest, and
+    no test bundle came along. Prints IPA_EMBEDDED (the bundles checked)."""
+    try:
+        with zipfile.ZipFile(ipa) as z:
+            names = z.namelist()
+            apps = [n for n in names if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+            if len(apps) != 1:
+                raise Fail(f"the .ipa holds {len(apps)} app Info.plist files; expected one", 1)
+            top = apps[0][:-len("Info.plist")]
+            tests = sorted({n.split(".xctest/")[0] + ".xctest" for n in names if ".xctest/" in n})
+            if tests:
+                raise Fail(f"the .ipa holds a test bundle ({tests[0]})", 1)
+            main = plistlib.loads(z.read(apps[0]))
+            if main.get("ITSAppUsesNonExemptEncryption") is not False:
+                raise Fail("the .ipa's Info.plist does not say ITSAppUsesNonExemptEncryption NO", 1)
+            if top + "PrivacyInfo.xcprivacy" not in names:
+                raise Fail("the .ipa's app has no PrivacyInfo.xcprivacy", 1)
+            embedded = []
+            for n in sorted(names):
+                if not n.startswith(top) or n == apps[0]:
+                    continue
+                inner = n[len(top):]
+                if "Frameworks/" in inner or not re.fullmatch(r"(?:[^/]+/)*[^/]+\.(?:appex|app)/Info\.plist", inner):
+                    continue
+                doc = plistlib.loads(z.read(n))
+                where = inner[:-len("/Info.plist")]
+                got = (str(doc.get("CFBundleShortVersionString", "")), str(doc.get("CFBundleVersion", "")))
+                if got != (version, build):
+                    raise Fail(f"{where} in the .ipa is {got[0] or '?'} ({got[1] or '?'}), the app is "
+                               f"{version} ({build}); App Store Connect refuses the mismatch", 1)
+                embedded.append(where)
+    except (OSError, zipfile.BadZipFile, plistlib.InvalidFileException, ValueError, KeyError) as e:
+        raise Fail(f"cannot read the .ipa ({e})", 1)
+    print(f"IPA_EMBEDDED={q(' '.join(embedded))}")
+
+
+def _derived_data(dd_root, keep):
+    """The DerivedData folders in dd_root whose info.plist names a
+    WorkspacePath (made real) that keep(path) accepts."""
+    try:
+        entries = sorted(os.listdir(dd_root))
+    except OSError:
+        return
+    for name in entries:
+        info = os.path.join(dd_root, name, "info.plist")
+        try:
+            with open(info, "rb") as f:
+                ws = plistlib.load(f).get("WorkspacePath", "")
+        except (OSError, plistlib.InvalidFileException, ValueError, AttributeError):
+            continue
+        if isinstance(ws, str) and ws and keep(os.path.realpath(ws)):
+            print(os.path.join(dd_root, name))
+
+
+def cmd_derived_data_under(dd_root, prefix):
+    """The DerivedData folders Xcode made for a project inside prefix: the
+    test run's build of the scratch copy, which bin/ship.sh deletes with the
+    copy."""
+    base = os.path.realpath(prefix) + os.sep
+    _derived_data(dd_root, lambda ws: (ws + os.sep).startswith(base))
+
+
+def cmd_derived_data_stale(dd_root, ship_home):
+    """The DerivedData folders Xcode made for a project inside a scratch
+    folder (ship_home/run-*/) of an earlier ship: bin/ship.sh holds the
+    lock when it asks, so each was left by a run that was killed before its
+    cleanup. Only those: nothing else in DerivedData is ever named."""
+    base = os.path.realpath(ship_home) + os.sep
+    _derived_data(dd_root, lambda ws: ws.startswith(base) and re.match(r"run-[^/]+/", ws[len(base):]) is not None)
 
 
 # --- Godot source files ----------------------------------------------------
@@ -814,52 +1479,138 @@ def cmd_export(archive, options, out):
     sign-in on this Mac), else with the Xcode account. Output is scrubbed."""
     argv = ["xcodebuild", "-exportArchive", "-archivePath", archive,
             "-exportOptionsPlist", options, "-exportPath", out, "-allowProvisioningUpdates"]
+    return _signed_xcodebuild(argv, "export", out)
+
+
+def cmd_archive(kind, container, scheme, archive, derived):
+    """xcodebuild archive of a native Xcode project (the Xcode backend), for
+    any iOS device, Release, with the archive and DerivedData where ship.sh
+    says (its scratch folder: nothing in the repo, nothing in Xcode's own
+    Archives folder). Signs in as the export does: the App Store Connect key
+    when one is configured, else (or when Apple refuses the key) the Xcode
+    account. The key's values stay in this process; the output is scrubbed."""
+    if kind not in ("project", "workspace"):
+        raise Fail("archive: the first argument must be project or workspace")
+    argv = ["xcodebuild", "archive", f"-{kind}", container, "-scheme", scheme, "-configuration", "Release",
+            "-destination", "generic/platform=iOS", "-archivePath", archive, "-derivedDataPath", derived,
+            "-allowProvisioningUpdates"]
+    return _signed_xcodebuild(argv, "archive", archive)
+
+
+# What xcodebuild prints when signing in or signing failed, as opposed to a
+# build failure (a compile error, a failing script phase): only these send an
+# archive that failed with the App Store Connect key on to the Xcode account.
+# From xcodebuild's own wording: cloud-managed signing refused for the key
+# ("Cloud signing permission error"), no certificate or profile it may use,
+# no account in Xcode, a target with no team, and the key itself refused
+# (an authentication failure, HTTP 401 or 403). Matched case-insensitively,
+# only on lines that say "error" (so a source line Swift quotes under a
+# compile error cannot pass for one).
+SIGNING_FAILURE_PATTERNS = (
+    r"cloud signing permission",
+    r"no signing certificate",
+    r"no profiles? for",
+    r"requires a provisioning profile",
+    r"provisioning profile .*(?:doesn't|does not|isn't|is not|has expired)",
+    r"no accounts:",
+    r"no account for team",
+    r"signing for .* requires a development team",
+    r"failed to authenticate",
+    r"authentication (?:failed|failure|error|credentials|key)",
+    r"\bunauthori[sz]ed\b",
+    r"\bforbidden\b",
+    r"(?:status|code|http)[ :=]*40[13]\b",
+)
+SIGNING_FAILURE = re.compile("|".join(SIGNING_FAILURE_PATTERNS), re.I)
+# How many of a failed run's "error:" lines are repeated at the end of its
+# output (where ship.sh's last lines of the log will show them).
+ERROR_LINES_SHOWN = 20
+
+
+def _signed_xcodebuild(base, label, out):
+    """Runs base (an xcodebuild command with -allowProvisioningUpdates)
+    signed in with the App Store Connect key, then, if that fails, again
+    with the Xcode account after deleting out. The archive is tried again
+    only when the key attempt failed at signing (SIGNING_FAILURE_PATTERNS):
+    a compile error fails once, with its error lines. The export (cheap, and
+    its failures are almost always sign-in) is tried again on any failure.
+    label names the step in the printed lines ("export", "archive")."""
     secrets = []
     try:
         creds = signing_credentials()
     except Fail as e:
         # Only "no key configured at all" falls back to the Xcode account. A
         # key that is configured but cannot be loaded (a broken signing.json,
-        # a missing key file) stops the export with that reason.
+        # a missing key file) stops the step with that reason.
         if signing_config_path() is not None or not str(e).startswith("No credentials"):
-            raise Fail(f"the export's App Store Connect key could not be loaded: {e}", 1)
+            raise Fail(f"the {label}'s App Store Connect key could not be loaded: {e}", 1)
         creds = None
-        print("    export: no App Store Connect key configured; using the Xcode account")
-    base = list(argv)
+        print(f"    {label}: no App Store Connect key configured; using the Xcode account")
+    argv = list(base)
     if creds:
         secrets = secrets_of(creds)
         argv = base + ["-authenticationKeyPath", creds["key_path"],
                        "-authenticationKeyID", creds["key_id"],
                        "-authenticationKeyIssuerID", creds["issuer_id"]]
-        print("    export: signing in with the App Store Connect key")
-    code, key_error = _run_export(argv, secrets)
-    if code != 0 and creds:
-        # A key without cloud-signing access (anything below Admin) is refused
-        # here; the Xcode account may still be able to sign.
-        print("    export: the key could not sign; trying the Xcode account")
-        shutil.rmtree(out, ignore_errors=True)
-        code, _ = _run_export(base, secrets)
-        if code != 0 and key_error:
-            # Last, so it is in the lines ship.sh shows on failure.
-            print("    export: both sign-ins failed; the key attempt said: " + key_error)
+        print(f"    {label}: signing in with the App Store Connect key")
+    code, key_run = _run_xcodebuild(argv, secrets)
+    if code == 0:
+        return 0
+    if not creds:
+        _show_errors(label, key_run)
+        return code
+    if label == "archive" and not _signing_failed(key_run["text"]):
+        print(f"    {label}: failed with the App Store Connect key, and not at signing; "
+              "not trying the Xcode account")
+        _show_errors(label, key_run)
+        return code
+    # A key without cloud-signing access (anything below Admin) is refused
+    # here; the Xcode account may still be able to sign.
+    print(f"    {label}: the key could not sign; trying the Xcode account")
+    shutil.rmtree(out, ignore_errors=True)
+    code, account_run = _run_xcodebuild(base, secrets)
+    if code != 0:
+        _show_errors(label, account_run)
+        # Last, so it is in the lines ship.sh shows on failure.
+        print(f"    {label}: both sign-ins failed; the key attempt said: " + key_run["last"])
     return code
 
 
-def _run_export(argv, secrets):
+def _signing_failed(text):
+    return any(SIGNING_FAILURE.search(line) for line in text.splitlines() if "error" in line.lower())
+
+
+def _show_errors(label, run):
+    """Repeats a failed run's "error:" lines (from its whole output, which
+    ship.sh shows only the end of) at the end."""
+    errors = list(dict.fromkeys(run["errors"]))
+    if not errors:
+        return
+    print(f"    {label}: the error lines in xcodebuild's output ({len(errors)}):")
+    for line in errors[:ERROR_LINES_SHOWN]:
+        print("    | " + line)
+    if len(errors) > ERROR_LINES_SHOWN:
+        print(f"    | ... and {len(errors) - ERROR_LINES_SHOWN} more in the log")
+
+
+def _run_xcodebuild(argv, secrets):
     """Runs xcodebuild, prints its scrubbed output, and returns (exit code,
-    its last "error:" line, scrubbed, or "")."""
+    {"text": the scrubbed output, "errors": its "error:" lines, "last": its
+    last "error:" line, else its last line})."""
     try:
         r = subprocess.run(argv, capture_output=True, text=True)
     except OSError as e:
         raise Fail(scrub(f"could not run xcodebuild: {e}", secrets), 1)
-    last_error = last_line = ""
-    for line in scrub((r.stdout or "") + (r.stderr or ""), secrets).splitlines():
+    text = scrub((r.stdout or "") + (r.stderr or ""), secrets)
+    errors, last_line = [], ""
+    for line in text.splitlines():
         if line.strip():
             print("    " + line)
             last_line = line.strip()
             if "error:" in line:
-                last_error = line.strip()
-    return (0 if r.returncode == 0 else 1), (last_error or last_line)
+                errors.append(line.strip())
+    return (0 if r.returncode == 0 else 1), {"text": text, "errors": errors,
+                                              "last": errors[-1] if errors else last_line}
 
 
 def main(argv):
@@ -891,6 +1642,12 @@ def main(argv):
         "creds-check": (0, cmd_creds_check),
         "upload": (1, lambda: cmd_upload(*args)),
         "export": (3, lambda: cmd_export(*args)),
+        "archive": (5, lambda: cmd_archive(*args)),
+        "xcode-source": (6, lambda: cmd_xcode_source(*args)),
+        "xcode-check": (5, lambda: cmd_xcode_check(*args)),
+        "xcode-ipa": (3, lambda: cmd_xcode_ipa(*args)),
+        "derived-data-under": (2, lambda: cmd_derived_data_under(*args)),
+        "derived-data-stale": (2, lambda: cmd_derived_data_stale(*args)),
         "sha256": (1, lambda: print(sha256(args[0]))),
     }
     if cmd == "godot-patch":
@@ -909,6 +1666,10 @@ def main(argv):
         return cmd_godot_patch(args[0], args[1], plugins, options) or 0
     if cmd == "manifest-write":
         return cmd_manifest_write(args[0], args[1:]) or 0
+    if cmd == "changed-since-release":
+        if len(args) < 3:
+            raise Fail("usage: ship.py changed-since-release <repo> <sha> <glob>...")
+        return cmd_changed_since_release(args[0], args[1], args[2:]) or 0
     if cmd == "marker-write":
         if not args:
             raise Fail("usage: ship.py marker-write <path> key=value...")
