@@ -131,6 +131,8 @@ if a and a[0] == "archive":
 elif "-exportArchive" in a:
     if brk == "export-fail":
         sys.exit("** EXPORT FAILED **")
+    if brk == "export-key-denied" and "-authenticationKeyPath" in a:
+        sys.exit("error: exportArchive Cloud signing permission error")
     if brk == "export-none":
         os.makedirs(opt("-exportPath")); sys.exit(0)
     info = json.load(open(os.path.join(opt("-archivePath"), "fake.json")))
@@ -744,6 +746,22 @@ if [[ $CODE -eq 0 ]] && grep -q 'taking over a lock left by a ship that is gone'
   ok "ship: takes over a dead ship's lock and deletes its scratch folder"
 else bad "ship: dead lock (exit $CODE): $(tail -n 3 <<<"$OUT")"; fi
 rm -rf "$T/shiphome"/ShipTest-*
+
+# --- export signs in with the key, and falls back to the Xcode account ----------------------------------------------------------
+git -C "$A" status --porcelain | grep -q . && { git -C "$A" add -A; git -C "$A" commit -qm "tidy before export tests"; }
+E0=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
+ship "$A" --rehearse
+LASTX=$(grep -- '-exportArchive' "$FAKE_LOG" | tail -n 1)
+if [[ $CODE -eq 0 && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $((E0 + 1)) ]] && grep -q -- '-authenticationKeyPath' <<<"$LASTX"; then
+  ok "ship: the export signs in with the App Store Connect key"
+else bad "ship: export did not use the key (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
+E0=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
+FAKE_XCB_BREAK=export-key-denied ship "$A" --rehearse
+LASTX=$(grep -- '-exportArchive' "$FAKE_LOG" | tail -n 1)
+if [[ $CODE -eq 0 && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $((E0 + 2)) ]] && ! grep -q -- '-authenticationKeyPath' <<<"$LASTX" \
+   && grep -q '^ship: export: passed' <<<"$OUT"; then
+  ok "ship: a key that cannot sign falls back to the Xcode account"
+else bad "ship: no fallback when the key cannot sign (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
 
 # --- credentials never appear in any output -------------------------------------------------------------------------------------
 LEAKS=""

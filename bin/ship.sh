@@ -322,8 +322,11 @@ else
 </dict>
 </plist>
 PLIST
-  logged export xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportOptionsPlist "$OPTIONS" \
-    -exportPath "$WORK/export" -allowProvisioningUpdates || die "xcodebuild -exportArchive failed"
+  # Through lib/ship.py so the export can sign in with the App Store Connect
+  # key (no dependence on the Xcode account's sign-in) without the key's
+  # values ever reaching this script or the log.
+  logged export "${SHIPPY[@]}" export "$ARCHIVE" "$OPTIONS" "$WORK/export" \
+    || die "xcodebuild -exportArchive failed"
   IPAS=()
   for f in "$WORK"/export/*.ipa; do [ -f "$f" ] && IPAS+=("$f"); done
   [ ${#IPAS[@]} -eq 1 ] || die "expected one .ipa from the export, found ${#IPAS[@]}"

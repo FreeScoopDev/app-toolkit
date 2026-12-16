@@ -22,6 +22,7 @@ import plistlib
 import re
 import shlex
 import struct
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -565,6 +566,46 @@ def cmd_upload(ipa):
     return 0 if r.returncode == 0 else 1
 
 
+def cmd_export(archive, options, out):
+    """xcodebuild -exportArchive, signed in with the App Store Connect key when
+    one is configured (so the export does not depend on the Xcode account's
+    sign-in on this Mac), else with the Xcode account. Output is scrubbed."""
+    argv = ["xcodebuild", "-exportArchive", "-archivePath", archive,
+            "-exportOptionsPlist", options, "-exportPath", out, "-allowProvisioningUpdates"]
+    secrets = []
+    try:
+        creds = credentials()
+    except Fail:
+        creds = None
+        print("    export: no App Store Connect key configured; using the Xcode account")
+    base = list(argv)
+    if creds:
+        secrets = secrets_of(creds)
+        argv = base + ["-authenticationKeyPath", creds["key_path"],
+                       "-authenticationKeyID", creds["key_id"],
+                       "-authenticationKeyIssuerID", creds["issuer_id"]]
+        print("    export: signing in with the App Store Connect key")
+    code = _run_export(argv, secrets)
+    if code != 0 and creds:
+        # A key without cloud-signing access (anything below Admin) is refused
+        # here; the Xcode account may still be able to sign.
+        print("    export: the key could not sign; trying the Xcode account")
+        shutil.rmtree(out, ignore_errors=True)
+        code = _run_export(base, secrets)
+    return code
+
+
+def _run_export(argv, secrets):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True)
+    except OSError as e:
+        raise Fail(scrub(f"could not run xcodebuild: {e}", secrets), 1)
+    for line in scrub((r.stdout or "") + (r.stderr or ""), secrets).splitlines():
+        if line.strip():
+            print("    " + line)
+    return 0 if r.returncode == 0 else 1
+
+
 def main(argv):
     if not argv:
         raise Fail("usage: ship.py <command> [args]")
@@ -587,6 +628,7 @@ def main(argv):
         "kept-stale": (3, lambda: cmd_kept_stale(*args)),
         "creds-check": (0, cmd_creds_check),
         "upload": (1, lambda: cmd_upload(*args)),
+        "export": (3, lambda: cmd_export(*args)),
         "sha256": (1, lambda: print(sha256(args[0]))),
     }
     if cmd == "godot-patch":
