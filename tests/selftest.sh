@@ -824,6 +824,11 @@ else code=0; wait $P3 || code=$?; out=$(cat "$T/stale.out")
 code=0; out=$(CI=1 PATH="$TB:$PATH" TEST_LOCK_DIR="$T/locks" TEST_OUTPUT_DIR="$T/testout" "$K/bin/test.sh" "$T/Kiln" 2>&1) || code=$?
 [[ $code -eq 0 && -z "$(ls -A "$T/locks")" ]] && ok "test.sh takes no lock on CI" || bad "test.sh on CI (exit $code): $out"
 
+# bin/ship.sh, every stage with faked tools: its own file, since it builds a
+# fixture app and fakes for godot, xcodebuild, xcrun, gh and asc.py.
+for f in "$K"/lib/*.sh; do bash -n "$f" || bad "bash syntax: $f"; done
+if bash "$K/tests/test_ship.sh"; then :; else bad "tests/test_ship.sh (its FAIL lines are above)"; fi
+
 echo
 if [[ $FAILS -gt 0 ]]; then echo "$FAILS check(s) failed"; exit 1; fi
 echo "All checks passed."

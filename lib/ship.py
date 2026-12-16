@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""Helpers for bin/ship.sh: config, Godot source files, checks, the kept-build
+manifest, App Store Connect build lists, and the upload.
+
+Usage: ship.py <command> [args]   (bin/ship.sh is the only caller)
+
+Commands that answer a question exit 0 for yes and 1 for no; a bad file or
+argument exits 2 with a one-line reason on stderr. Commands that print shell
+assignments quote every value, so nothing read from a repo can run as a
+command when ship.sh evals it.
+
+Credentials are read the way bin/asc.py reads them (its load_credentials), and
+only inside this process: they are never printed, never put in the
+environment of anything but altool, and every value is scrubbed from the
+tool output this prints.
+"""
+import hashlib
+import importlib.util
+import json
+import os
+import plistlib
+import re
+import shlex
+import struct
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+TOOLKIT = Path(__file__).resolve().parent.parent
+ENGINES = ("godot", "xcode")
+SHIP_KEYS = {"engine", "teamId", "bundleId", "testCommand", "verifyTimeoutMinutes", "godot"}
+GODOT_KEYS = {"preset", "exportName", "minIOS", "prepare", "editorPlugins", "requiredInProject",
+              "packForbidden", "iap"}
+IAP_KEYS = {"shopFile", "build", "presetOptions", "requiredInProject", "marker"}
+# Files only GUT ships with; game code and project settings may name
+# "addons/gut/" itself, so that string alone proves nothing.
+PACK_FORBIDDEN_DEFAULT = ["addons/gut/GutScene"]
+# Required-reason APIs the Godot engine calls. App Store Connect rejects an
+# upload (ITMS-91053) unless the privacy manifest gives each its reason.
+GODOT_PRIVACY_REASONS = {
+    "NSPrivacyAccessedAPICategoryFileTimestamp": "C617.1",
+    "NSPrivacyAccessedAPICategorySystemBootTime": "35F9.1",
+    "NSPrivacyAccessedAPICategoryDiskSpace": "E174.1",
+}
+
+
+class Fail(Exception):
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.code = code
+
+
+q = shlex.quote
+
+
+def shell_array(name, items):
+    return f"{name}=(" + " ".join(q(str(i)) for i in items) + ")"
+
+
+# --- config ----------------------------------------------------------------
+
+def _str(d, key, where, default=None):
+    v = d.get(key, default)
+    if not isinstance(v, str) or not v.strip():
+        raise Fail(f"app.json: {where}{key} must be a non-empty string")
+    return v
+
+
+def _strlist(d, key, where, default=()):
+    v = d.get(key, list(default))
+    if not isinstance(v, list) or not all(isinstance(s, str) and s for s in v):
+        raise Fail(f"app.json: {where}{key} must be a list of non-empty strings")
+    return v
+
+
+def _commands(d, key, where):
+    v = d.get(key, [])
+    if not isinstance(v, list) or not all(isinstance(c, list) and c and all(isinstance(a, str) and a for a in c)
+                                          for c in v):
+        raise Fail(f"app.json: {where}{key} must be a list of commands, each a list of strings "
+                   '(e.g. [["scripts/fetch_plugin.sh"]])')
+    return v
+
+
+def _unknown(d, allowed, where):
+    extra = set(d) - allowed
+    if extra:
+        raise Fail(f"app.json: unknown keys in {where} (typo?): {', '.join(sorted(extra))}")
+
+
+def cmd_config(repo):
+    path = Path(repo) / ".claude" / "app.json"
+    try:
+        cfg = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        raise Fail(f"app.json: cannot read {path}: {e}")
+    ship = cfg.get("ship")
+    if not isinstance(ship, dict):
+        raise Fail(f"app.json: no \"ship\" section in {path} (docs/ship.md lists its keys)")
+    _unknown(ship, SHIP_KEYS, "ship")
+    engine = _str(ship, "engine", "ship.")
+    if engine not in ENGINES:
+        raise Fail(f"app.json: ship.engine must be one of {', '.join(ENGINES)}")
+    team = _str(ship, "teamId", "ship.")
+    if not re.fullmatch(r"[A-Z0-9]{10}", team):
+        raise Fail("app.json: ship.teamId must be the 10-character Apple team ID")
+    bundle = _str(ship, "bundleId", "ship.")
+    if not re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z0-9.-]+", bundle):
+        raise Fail("app.json: ship.bundleId does not look like a bundle id")
+    test = _strlist(ship, "testCommand", "ship.")
+    if not test:
+        raise Fail("app.json: ship.testCommand must name a command (tests run before every ship)")
+    timeout = ship.get("verifyTimeoutMinutes", 60)
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 240:
+        raise Fail("app.json: ship.verifyTimeoutMinutes must be a whole number from 1 to 240")
+    out = [f"SHIP_APP={q(_str(cfg, 'app', ''))}", f"SHIP_ENGINE={q(engine)}", f"SHIP_TEAM_ID={q(team)}",
+           f"SHIP_BUNDLE_ID={q(bundle)}", shell_array("SHIP_TEST_CMD", test),
+           f"SHIP_VERIFY_TIMEOUT_MINUTES={timeout}"]
+    if engine == "godot":
+        g = ship.get("godot")
+        if not isinstance(g, dict):
+            raise Fail("app.json: ship.godot must be an object for engine godot")
+        _unknown(g, GODOT_KEYS, "ship.godot")
+        preset = _str(g, "preset", "ship.godot.", cfg.get("scheme"))
+        name = _str(g, "exportName", "ship.godot.", cfg.get("app"))
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise Fail("app.json: ship.godot.exportName must be letters, digits, _ or -")
+        min_ios = _str(g, "minIOS", "ship.godot.", "15.0")
+        if not re.fullmatch(r"\d+(\.\d+)*", min_ios):
+            raise Fail("app.json: ship.godot.minIOS must look like 15.0")
+        prepare = _commands(g, "prepare", "ship.godot.")
+        plugins = _strlist(g, "editorPlugins", "ship.godot.")
+        if "requiredInProject" not in g:
+            raise Fail("app.json: ship.godot.requiredInProject is required (what the Xcode project must link, "
+                       'e.g. ["GameKit.framework"]; [] if nothing)')
+        required = _strlist(g, "requiredInProject", "ship.godot.")
+        forbidden = PACK_FORBIDDEN_DEFAULT + _strlist(g, "packForbidden", "ship.godot.")
+        out += [f"SHIP_GODOT_PRESET={q(preset)}", f"SHIP_EXPORT_NAME={q(name)}", f"SHIP_MIN_IOS={q(min_ios)}",
+                f"SHIP_PREPARE_COUNT={len(prepare)}"]
+        out += [shell_array(f"SHIP_PREPARE_{i}", c) for i, c in enumerate(prepare)]
+        out += [shell_array("SHIP_EDITOR_PLUGINS", plugins), shell_array("SHIP_REQUIRED_IN_PROJECT", required),
+                shell_array("SHIP_PACK_FORBIDDEN", forbidden)]
+        iap = g.get("iap")
+        if iap is None:
+            out += ["SHIP_IAP=no", "SHIP_IAP_SHOP=''", "SHIP_IAP_BUILD_COUNT=0", "SHIP_IAP_OPTIONS=()",
+                    "SHIP_IAP_REQUIRED=()", "SHIP_IAP_MARKER=''"]
+        else:
+            if not isinstance(iap, dict):
+                raise Fail("app.json: ship.godot.iap must be an object")
+            _unknown(iap, IAP_KEYS, "ship.godot.iap")
+            build = _commands(iap, "build", "ship.godot.iap.")
+            options = _strlist(iap, "presetOptions", "ship.godot.iap.")
+            if not all(re.fullmatch(r"[A-Za-z0-9_/.-]+=\S.*", o) for o in options):
+                raise Fail("app.json: ship.godot.iap.presetOptions must be key=value lines")
+            req = _strlist(iap, "requiredInProject", "ship.godot.iap.")
+            if not req:
+                raise Fail("app.json: ship.godot.iap.requiredInProject must name what a purchase build links")
+            out += ["SHIP_IAP=yes", f"SHIP_IAP_SHOP={q(_str(iap, 'shopFile', 'ship.godot.iap.'))}",
+                    f"SHIP_IAP_BUILD_COUNT={len(build)}"]
+            out += [shell_array(f"SHIP_IAP_BUILD_{i}", c) for i, c in enumerate(build)]
+            out += [shell_array("SHIP_IAP_OPTIONS", options), shell_array("SHIP_IAP_REQUIRED", req),
+                    f"SHIP_IAP_MARKER={q(_str(iap, 'marker', 'ship.godot.iap.'))}"]
+    print("\n".join(out))
+
+
+# --- Godot source files ----------------------------------------------------
+
+def sections(text):
+    """[(name, [lines])] for an INI-like Godot file; lines exclude the header."""
+    result, name, lines = [], None, []
+    for line in text.splitlines():
+        m = re.fullmatch(r"\[([^\]]+)\]\s*", line)
+        if m:
+            result.append((name, lines))
+            name, lines = m.group(1), []
+        else:
+            lines.append(line)
+    result.append((name, lines))
+    return result
+
+
+def value(lines, key):
+    for line in lines:
+        m = re.fullmatch(re.escape(key) + r'\s*=\s*"(.*)"\s*', line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def find_preset(presets_text, preset):
+    """The index N of [preset.N] whose name is preset."""
+    found = []
+    for name, lines in sections(presets_text):
+        m = re.fullmatch(r"preset\.(\d+)", name or "")
+        if m and value(lines, "name") == preset:
+            found.append(m.group(1))
+    if len(found) != 1:
+        raise Fail(f"export_presets.cfg has {len(found)} presets named {preset!r}; expected exactly one", 1)
+    return found[0]
+
+
+def cmd_godot_source(root, preset):
+    root = Path(root)
+    try:
+        project = (root / "project.godot").read_text()
+        presets = (root / "export_presets.cfg").read_text()
+    except OSError as e:
+        raise Fail(f"cannot read the Godot project: {e}", 1)
+    version = None
+    for name, lines in sections(project):
+        if name == "application":
+            version = value(lines, "config/version")
+    idx = find_preset(presets, preset)
+    opts = dict(sections(presets)).get(f"preset.{idx}.options", [])
+    build = value(opts, "application/version")
+    short = value(opts, "application/short_version")
+    if not version:
+        raise Fail("version missing: no application/config/version in project.godot", 1)
+    if not build:
+        raise Fail(f"build missing: no application/version in preset {preset!r}", 1)
+    if not re.fullmatch(r"\d+", build):
+        raise Fail(f"build {build!r} in preset {preset!r} is not a whole number", 1)
+    if short not in (None, "", version):
+        raise Fail(f"version mismatch: project.godot says {version}, preset {preset!r} short_version says {short}", 1)
+    print("\n".join([
+        f"SRC_VERSION={q(version)}", f"SRC_BUILD={q(build)}",
+        f"SRC_MIN_IOS={q(value(opts, 'application/min_ios_version') or '')}",
+        f"SRC_BUNDLE_ID={q(value(opts, 'application/bundle_identifier') or '')}",
+        f"SRC_TEAM_ID={q(value(opts, 'application/app_store_team_id') or '')}",
+    ]))
+
+
+def cmd_godot_patch(root, preset, plugins, options):
+    """Enables editor plugins in project.godot and adds key=value options to the
+    preset, in the scratch build copy only; then reads both back."""
+    root = Path(root)
+    if plugins:
+        path = root / "project.godot"
+        text = path.read_text()
+        lines = text.splitlines()
+        start = next((i for i, l in enumerate(lines) if l.strip() == "[editor_plugins]"), None)
+        if start is None:
+            lines += ["", "[editor_plugins]", "", "enabled=PackedStringArray()"]
+            at = len(lines) - 1
+        else:
+            end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")), len(lines))
+            at = next((i for i in range(start + 1, end) if lines[i].startswith("enabled=")), None)
+            if at is None:
+                lines.insert(start + 1, "enabled=PackedStringArray()")
+                at = start + 1
+        have = re.findall(r'"([^"]*)"', lines[at])
+        for p in plugins:
+            if p not in have:
+                have.append(p)
+        lines[at] = "enabled=PackedStringArray(" + ", ".join(f'"{p}"' for p in have) + ")"
+        path.write_text("\n".join(lines) + "\n")
+        again = sections(path.read_text())
+        line = next((l for n, ls in again if n == "editor_plugins" for l in ls if l.startswith("enabled=")), "")
+        missing = [p for p in plugins if f'"{p}"' not in line]
+        if missing:
+            raise Fail(f"could not enable editor plugin(s) {', '.join(missing)} in project.godot", 1)
+    if options:
+        path = root / "export_presets.cfg"
+        text = path.read_text()
+        idx = find_preset(text, preset)
+        lines = text.splitlines()
+        header = f"[preset.{idx}.options]"
+        try:
+            start = lines.index(header)
+        except ValueError:
+            raise Fail(f"export_presets.cfg has no {header} section", 1)
+        end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")), len(lines))
+        keys = {o.split("=", 1)[0] for o in options}
+        body = [l for l in lines[start + 1:end] if l.split("=", 1)[0] not in keys]
+        lines[start + 1:end] = options + body
+        path.write_text("\n".join(lines) + "\n")
+        opts = dict(sections(path.read_text())).get(f"preset.{idx}.options", [])
+        missing = [o for o in options if o not in opts]
+        if missing:
+            raise Fail(f"could not set {', '.join(missing)} in preset {preset!r}", 1)
+
+
+# --- checks on the exported project ------------------------------------------
+
+def version_tuple(text):
+    if not re.fullmatch(r"\d+(\.\d+)*", text or ""):
+        raise Fail(f"{text!r} is not a version number like 15.0", 1)
+    parts = [int(p) for p in text.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def cmd_at_least(have, need):
+    return 0 if version_tuple(have) >= version_tuple(need) else 1
+
+
+def cmd_build_gt(new, old):
+    return 0 if version_tuple(new) > version_tuple(old) else 1
+
+
+def cmd_privacy(path, app):
+    try:
+        with open(path, "rb") as f:
+            doc = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException, ValueError) as e:
+        raise Fail(f"privacy manifest missing or unreadable ({e})", 1)
+    if doc.get("NSPrivacyTracking") is not False:
+        raise Fail("privacy manifest: tracking is on or undeclared", 1)
+    if doc.get("NSPrivacyCollectedDataTypes"):
+        raise Fail(f"privacy manifest declares collected data; {app} collects none", 1)
+    have = {}
+    for entry in doc.get("NSPrivacyAccessedAPITypes", []):
+        have.setdefault(entry.get("NSPrivacyAccessedAPIType"), set()).update(
+            entry.get("NSPrivacyAccessedAPITypeReasons", []))
+    missing = [f"{api} ({code})" for api, code in GODOT_PRIVACY_REASONS.items() if code not in have.get(api, set())]
+    if missing:
+        raise Fail("privacy manifest is missing a required reason: " + ", ".join(missing), 1)
+
+
+def cmd_shop_on(path):
+    """0 when the shop file says "enabled": true, 1 when it does not."""
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Fail(f"cannot read the shop file {path} ({e})", 2)
+    return 0 if isinstance(doc, dict) and doc.get("enabled") is True else 1
+
+
+def cmd_plist_false(path, key):
+    try:
+        with open(path, "rb") as f:
+            doc = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException, ValueError) as e:
+        raise Fail(f"cannot read {os.path.basename(path)} ({e})", 1)
+    return 0 if doc.get(key) is False else 1
+
+
+def cmd_png_alpha(path):
+    """0 when the PNG has no alpha channel, 1 when it has one (colour type 4 or
+    6, or a tRNS chunk: what App Store Connect rejects in a 1024 icon)."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as e:
+        raise Fail(f"cannot read the icon ({e})", 1)
+    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        raise Fail("the 1024 icon is not a PNG", 1)
+    width, height = struct.unpack(">II", data[16:24])
+    if (width, height) != (1024, 1024):
+        raise Fail(f"the 1024 icon is {width}x{height}", 1)
+    if data[25] in (4, 6):
+        return 1
+    i = 8
+    while i + 8 <= len(data):
+        length, kind = struct.unpack(">I4s", data[i:i + 8])
+        if kind == b"tRNS":
+            return 1
+        if kind == b"IEND":
+            break
+        i += 12 + length
+    return 0
+
+
+def cmd_ipa_info(ipa):
+    """The bundle id, version and build the .ipa itself carries."""
+    try:
+        with zipfile.ZipFile(ipa) as z:
+            names = [n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+            if len(names) != 1:
+                raise Fail(f"the .ipa holds {len(names)} app Info.plist files; expected one", 1)
+            doc = plistlib.loads(z.read(names[0]))
+    except (OSError, zipfile.BadZipFile, plistlib.InvalidFileException, ValueError) as e:
+        raise Fail(f"cannot read the .ipa ({e})", 1)
+    print("\n".join([f"IPA_BUNDLE_ID={q(str(doc.get('CFBundleIdentifier', '')))}",
+                     f"IPA_VERSION={q(str(doc.get('CFBundleShortVersionString', '')))}",
+                     f"IPA_BUILD={q(str(doc.get('CFBundleVersion', '')))}"]))
+
+
+# --- the kept build's manifest -----------------------------------------------
+
+MANIFEST = "ship.json"
+MANIFEST_KEYS = ("app", "bundleId", "commit", "version", "build", "ipa", "sha256", "size")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def cmd_manifest_write(folder, pairs):
+    data = dict(p.split("=", 1) for p in pairs)
+    ipa = Path(folder) / data["ipa"]
+    data["sha256"] = sha256(ipa)
+    data["size"] = str(ipa.stat().st_size)
+    missing = [k for k in MANIFEST_KEYS if not data.get(k)]
+    if missing:
+        raise Fail(f"manifest is missing {', '.join(missing)}", 1)
+    (Path(folder) / MANIFEST).write_text(json.dumps({k: data[k] for k in MANIFEST_KEYS}, indent=2) + "\n")
+
+
+def cmd_manifest_read(folder):
+    """Prints the manifest as KEPT_* assignments after checking the .ipa's
+    sha256 still matches what was recorded when it was built."""
+    path = Path(folder) / MANIFEST
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        raise Fail(f"no readable {MANIFEST} in {folder} ({e}); is it a folder a --no-upload run kept?", 1)
+    if not isinstance(data, dict) or any(not isinstance(data.get(k), str) or not data.get(k) for k in MANIFEST_KEYS):
+        raise Fail(f"{MANIFEST} in {folder} is incomplete", 1)
+    if "/" in data["ipa"] or data["ipa"].startswith("."):
+        raise Fail(f"{MANIFEST} names an odd .ipa path", 1)
+    ipa = Path(folder) / data["ipa"]
+    if not ipa.is_file():
+        raise Fail(f"the kept .ipa {ipa} is gone", 1)
+    got = sha256(ipa)
+    if got != data["sha256"]:
+        raise Fail(f"the kept .ipa changed since it was built (sha256 {got[:12]}, recorded {data['sha256'][:12]})", 1)
+    print("\n".join(f"KEPT_{k.upper()}={q(data[k])}" for k in MANIFEST_KEYS))
+
+
+# --- the upload marker ---------------------------------------------------------
+# Written just before an upload starts, so --verify-only can tell which commit
+# went up: without it, --verify-only would tag any commit whose version and
+# build App Store Connect happens to list. One per app; no credentials.
+
+MARKER_KEYS = ("app", "bundleId", "version", "build", "commit", "sha256")
+
+
+def cmd_marker_write(path, pairs):
+    data = dict(p.split("=", 1) for p in pairs)
+    missing = [k for k in MARKER_KEYS if not data.get(k)]
+    extra = sorted(set(data) - set(MARKER_KEYS))
+    if missing or extra:
+        raise Fail(f"upload marker: missing {', '.join(missing) or 'nothing'}, unknown {', '.join(extra) or 'nothing'}", 1)
+    tmp = Path(path).with_name(Path(path).name + ".tmp")
+    tmp.write_text(json.dumps({k: data[k] for k in MARKER_KEYS}, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def cmd_marker_read(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        raise Fail(f"no upload marker {path}: no upload of this app was started since its last tag, "
+                   "so there is nothing for --verify-only to finish", 1)
+    except (OSError, ValueError) as e:
+        raise Fail(f"the upload marker {path} cannot be read ({e})", 1)
+    if not isinstance(data, dict) or any(not isinstance(data.get(k), str) or not data.get(k) for k in MARKER_KEYS):
+        raise Fail(f"the upload marker {path} is incomplete", 1)
+    print("\n".join(f"MARKER_{k.upper()}={q(data[k])}" for k in MARKER_KEYS))
+
+
+# --- App Store Connect builds (asc.py builds output) --------------------------
+
+def asc_rows(text):
+    """(build, state) from asc.py builds' table: header BUILD STATE ..."""
+    lines = text.splitlines()
+    if not lines or not lines[0].split()[:2] == ["BUILD", "STATE"]:
+        raise Fail("asc.py builds printed something other than its table", 1)
+    rows = []
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and re.fullmatch(r"\d+(\.\d+)*", parts[0]):
+            rows.append((parts[0], parts[1]))
+    return rows
+
+
+def cmd_asc_highest():
+    rows = asc_rows(sys.stdin.read())
+    if rows:
+        print(max((b for b, _ in rows), key=version_tuple))
+
+
+def cmd_asc_state(build):
+    states = [s for b, s in asc_rows(sys.stdin.read()) if version_tuple(b) == version_tuple(build)]
+    print(states[0] if states else "NOT_LISTED")
+
+
+def cmd_asc_listed(build):
+    """0 when the table lists exactly this build number once (--verify-only)."""
+    n = sum(1 for b, _ in asc_rows(sys.stdin.read()) if b == build)
+    if n == 0:
+        raise Fail(f"App Store Connect does not list build {build}; --verify-only is for a build "
+                   "that was already uploaded", 1)
+    if n > 1:
+        raise Fail(f"App Store Connect lists build {build} {n} times; --verify-only needs it listed once", 1)
+
+
+def cmd_kept_stale(home, app, highest):
+    """The kept --no-upload folders of this app whose build is at or below
+    App Store Connect's highest: they can never be uploaded. A folder with no
+    readable ship.json is left alone."""
+    top = version_tuple(highest)
+    for d in sorted(Path(home).iterdir()):
+        if not d.is_dir() or d.name.startswith("run-"):
+            continue
+        try:
+            data = json.loads((d / MANIFEST).read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        build = data.get("build")
+        if data.get("app") != app or not isinstance(build, str) or not re.fullmatch(r"\d+(\.\d+)*", build):
+            continue
+        if version_tuple(build) <= top:
+            print(d)
+
+
+# --- upload ------------------------------------------------------------------
+
+def credentials():
+    spec = importlib.util.spec_from_file_location("asc", TOOLKIT / "bin" / "asc.py")
+    asc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(asc)
+    try:
+        return asc.load_credentials(os.environ)
+    except asc.Fail as e:
+        raise Fail(str(e), 1)
+
+
+def secrets_of(creds):
+    values = [creds["key_id"], creds["issuer_id"], creds["key_path"], os.path.basename(creds["key_path"])]
+    try:
+        for line in Path(creds["key_path"]).read_text().splitlines():
+            if line.strip() and "-----" not in line:
+                values.append(line.strip())
+    except (OSError, UnicodeDecodeError):
+        pass
+    return sorted({v for v in values if len(v) >= 4}, key=len, reverse=True)
+
+
+def scrub(text, secrets):
+    for s in secrets:
+        text = text.replace(s, "[redacted]")
+    return text
+
+
+def cmd_creds_check():
+    credentials()
+    r = subprocess.run(["xcrun", "--find", "altool"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail("xcrun cannot find altool (Xcode's command-line tools)", 1)
+
+
+def cmd_upload(ipa):
+    creds = credentials()
+    secrets = secrets_of(creds)
+    argv = ["xcrun", "altool", "--upload-package", ipa,
+            "--api-key", creds["key_id"], "--api-issuer", creds["issuer_id"],
+            "--p8-file-path", creds["key_path"], "--output-format", "json"]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True)
+    except OSError as e:
+        raise Fail(scrub(f"could not run xcrun altool: {e}", secrets), 1)
+    for line in scrub((r.stdout or "") + (r.stderr or ""), secrets).splitlines():
+        if line.strip():
+            print("    " + line)
+    return 0 if r.returncode == 0 else 1
+
+
+def main(argv):
+    if not argv:
+        raise Fail("usage: ship.py <command> [args]")
+    cmd, args = argv[0], argv[1:]
+    table = {
+        "config": (1, lambda: cmd_config(*args)),
+        "godot-source": (2, lambda: cmd_godot_source(*args)),
+        "at-least": (2, lambda: cmd_at_least(*args)),
+        "build-gt": (2, lambda: cmd_build_gt(*args)),
+        "privacy": (2, lambda: cmd_privacy(*args)),
+        "plist-false": (2, lambda: cmd_plist_false(*args)),
+        "shop-on": (1, lambda: cmd_shop_on(*args)),
+        "png-alpha": (1, lambda: cmd_png_alpha(*args)),
+        "ipa-info": (1, lambda: cmd_ipa_info(*args)),
+        "manifest-read": (1, lambda: cmd_manifest_read(*args)),
+        "marker-read": (1, lambda: cmd_marker_read(*args)),
+        "asc-highest": (0, cmd_asc_highest),
+        "asc-state": (1, lambda: cmd_asc_state(*args)),
+        "asc-listed": (1, lambda: cmd_asc_listed(*args)),
+        "kept-stale": (3, lambda: cmd_kept_stale(*args)),
+        "creds-check": (0, cmd_creds_check),
+        "upload": (1, lambda: cmd_upload(*args)),
+        "sha256": (1, lambda: print(sha256(args[0]))),
+    }
+    if cmd == "godot-patch":
+        # godot-patch <root> <preset> [--plugin P]... [--option K=V]...
+        if len(args) < 2:
+            raise Fail("usage: ship.py godot-patch <root> <preset> [--plugin P]... [--option K=V]...")
+        plugins, options, rest = [], [], args[2:]
+        while rest:
+            flag, val, rest = rest[0], rest[1] if len(rest) > 1 else None, rest[2:]
+            if flag == "--plugin" and val:
+                plugins.append(val)
+            elif flag == "--option" and val:
+                options.append(val)
+            else:
+                raise Fail(f"godot-patch: bad argument {flag}")
+        return cmd_godot_patch(args[0], args[1], plugins, options) or 0
+    if cmd == "manifest-write":
+        return cmd_manifest_write(args[0], args[1:]) or 0
+    if cmd == "marker-write":
+        if not args:
+            raise Fail("usage: ship.py marker-write <path> key=value...")
+        return cmd_marker_write(args[0], args[1:]) or 0
+    if cmd not in table:
+        raise Fail(f"unknown command {cmd}")
+    n, fn = table[cmd]
+    if len(args) != n:
+        raise Fail(f"{cmd} takes {n} argument(s)")
+    return fn() or 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(e.code)

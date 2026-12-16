@@ -16,7 +16,8 @@ from pathlib import Path
 
 REQUIRED = {"app", "project", "scheme", "unitTestTarget", "lintExcluded"}
 OPTIONAL = {"uiTestTarget", "xcodebuildExtraArgs", "versionSource", "reviewFocus", "notes",
-            "github", "requiredChecks", "criticMinLines", "criticPaths"}
+            "github", "requiredChecks", "criticMinLines", "criticPaths",
+            "ship"}  # "ship" is read and checked by lib/ship.py (docs/ship.md)
 
 
 def fail(msg: str) -> None:
