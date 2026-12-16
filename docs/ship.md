@@ -24,7 +24,8 @@ Joe's own folder: the run fetches and pushes a tag):
 ~/.claude/toolkit/bin/ship.sh <repo> --rehearse              # dry run on any clean commit; keeps nothing
 ~/.claude/toolkit/bin/ship.sh <repo> --prepare               # full ship, then fill in App Store Connect
 ~/.claude/toolkit/bin/ship.sh <repo> --prepare-only          # fill in App Store Connect for a build already shipped
-~/.claude/toolkit/bin/ship.sh <repo> --prepare-only --step create-version   # one write only
+~/.claude/toolkit/bin/ship.sh <repo> --prepare-only --step what-to-test     # one write only
+~/.claude/toolkit/bin/ship.sh <repo> --prepare-only --accept-card-edit      # use a card edited after the merge
 ```
 
 `--rehearse` is the dry run before a release PR merges (the games' old
@@ -49,41 +50,49 @@ Off by default. It writes to App Store Connect, so it runs only when asked:
 `--prepare` on a full ship (after the tag, before the report), or
 `--prepare-only` on its own. `--prepare` with any other mode flag, and
 `--prepare-only` with any other mode flag, is a usage error (exit 2), as is
-`--step` without `--prepare-only`. It never submits for review: nothing in
+`--step` without `--prepare-only`, and `--accept-card-edit` without
+`--prepare` or `--prepare-only`. It never submits for review: nothing in
 `bin/ship.sh` calls `asc.py submit`, and a test fails if any run does.
 
-It makes three writes, in this order, each through `bin/asc.py ... --yes`
+It makes four writes, in this order, each through `bin/asc.py ... --yes`
 with the everyday key (`~/.config/asc/config.json`, never `signing.json`):
 
 | Step (`--step`) | What it does | Already done when |
 | --- | --- | --- |
 | `create-version` | Reads `asc.py versions`; creates the iOS App Store version `<version>` if App Store Connect lists none (`asc.py create-version`) | the version exists in a state that can still be edited (`PREPARE_FOR_SUBMISSION`, `DEVELOPER_REJECTED`, `REJECTED`, `METADATA_REJECTED`, `INVALID_BINARY`). Any other state (in review, live) stops the stage with no write |
-| `whats-new` | Prints the Ship Card's What's New exactly, then sets it (`asc.py set-whats-new --file`, with `--locale ship.locale` when set) | the text already matches (`asc.py` says so and sends nothing) |
-| `attach-build` | Attaches the shipped build (`asc.py attach-build --build <build>`) | that build is already attached |
+| `whats-new` | Prints the Ship Card's What's New exactly, then sets it (`asc.py set-whats-new --file`, with `--locale ship.locale` when set) | the text already matches (`asc.py` sends nothing and writes `unchanged` to its `--status-file`) |
+| `attach-build` | Attaches the shipped build (`asc.py attach-build --build <build>`), replacing any other build attached | that build is already attached (`unchanged` in the status file) |
+| `what-to-test` | Prints the Ship Card's What to Test exactly, then sets it as the shipped build's TestFlight What to Test (`asc.py set-what-to-test --build <build> --version <version> --file`, with `--locale ship.locale` when set) | the text already matches (`unchanged` in the status file) |
+
+The editable states above are `asc.py`'s `EDITABLE_STATES`, the one list:
+`ship.sh` asks `lib/ship.py editable <state>`, which reads it from `asc.py`.
 
 Each step prints one line: `ship: prepare: <step>: created …`, `set`,
-`attached build N`, or `already set`. Re-running after a partial failure is
+`attached build N`, `replaced build M with N` (another build was attached),
+or `already set`. "Already set" and the build replaced come from the file
+`asc.py` writes with `--status-file` (`changed`, `changed previous=<build>`
+or `previous=none`, or `unchanged`), never from its printed output, which
+echoes the card's text: a card line that reads "already matches" cannot
+make a write look done. Re-running after a partial failure is
 safe: it never makes a second version, and a write already made is "already
 set". The run then prints the usual report line and a block for Joe: what is
-now filled in, what is left for him (What to Test, then review the version
-page, Add for Review, Submit), a link to the version page
+now filled in (What to Test included), what is left for him (review the
+version page, Add for Review, Submit), and a link to the version page
 (`https://appstoreconnect.apple.com/apps/<ship.appleId>/distribution/ios/version/inflight`,
 or the Apps page when `ship.appleId` is not set; the link is not checked
-against Apple), and the Ship Card's What to Test, exactly, to paste.
+against Apple). There is nothing left to paste.
 
-**What to Test is not set by the tool.** Apple's API documentation confirms
-the resource (`betaBuildLocalizations`, attribute `whatsNew`, `GET
-/v1/builds/{id}/betaBuildLocalizations`, `POST /v1/betaBuildLocalizations`,
-`PATCH /v1/betaBuildLocalizations/{id}`), but neither it nor App Store
-Connect Help gives the field's length limit, so `asc.py set-what-to-test`
-was left out rather than guess one (`docs/asc.md`). Joe pastes it: TestFlight
-→ the build → Test Details.
+**What to Test has no length check here.** Apple states no limit for the
+field, so none is invented (`docs/asc.md`): if Apple refuses the text, that
+one write fails with Apple's reason (below). Without `ship.locale`, the
+build must have exactly one What to Test localization already; otherwise
+the write is refused with the reason, and setting `ship.locale` fixes it.
 
 **`--prepare-only`** is for a build already uploaded, verified, and tagged. Its
 preflight is `--verify-only`'s without the upload marker, plus: App Store
 Connect lists the build exactly once and as `VALID`, and `v<version>` on
 `origin` points at HEAD. It skips tests, build, export, upload, verify, and
-tag. `--step create-version|whats-new|attach-build` runs exactly one write:
+tag. `--step create-version|whats-new|attach-build|what-to-test` runs exactly one write:
 the way each write's first live run is made, one at a time, output read in
 between.
 
@@ -95,6 +104,26 @@ HEAD, and parses the description. A card that does not parse stops the run
 at preflight, before anything is built, uploaded, or written, with one line
 saying why. Nothing is invented, trimmed, or reworded.
 
+**An edit after the merge stops the run.** `gh pr view` gives the
+description as it is now, not as merged. So preflight then reads its edit
+history with `gh api graphql` (`lib/ship.py edits-query`): the pull
+request's `mergedAt`, `lastEditedAt` ("the moment the editor made the last
+edit"), and `userContentEdits` ("a list of edits to this content", each
+edit's `editedAt`), all documented on the `PullRequest` object in GitHub's
+GraphQL reference (<https://docs.github.com/en/graphql/reference/pulls>)
+and listed by the API's own schema (`__type(name: "UserContentEdit")`). If
+the latest of those edit times is at or after `mergedAt`, preflight stops:
+`the Ship Card was edited after the merge (last edit <time>, merged <time>)`.
+Check the description is still what Joe approved, then run again with
+`--accept-card-edit`: the run goes on, prints
+`ship: preflight: WARNING: the Ship Card was edited after the merge (…); --accept-card-edit: using it as it is now`,
+and says it again in the report. If the history cannot be read (gh fails,
+GitHub returns errors, a field is missing, or more than 100 edits are
+listed), preflight stops too: a card is never assumed unedited. The
+history is read after the body, so an edit in between shows up as an edit
+after the merge. The flag is not carried into the "run next" commands a
+failure prints: add it again only after checking the card again.
+
 ### The Ship Card format the parser accepts
 
 - Two headings, each exactly once, at any level (`#` to `######`), with
@@ -103,7 +132,10 @@ saying why. Nothing is invented, trimmed, or reworded.
 - A section is every line after its heading up to the next heading. That next
   heading may be at the same or a higher level, or be the other section's
   heading at any level; any other deeper heading (a sub-heading) is refused,
-  since the text would stop short of what Joe read.
+  since the text would stop short of what Joe read. So every other part of
+  the card (QA cards, QA pre-pass, Console steps, Release check, Crashes and
+  feedback) goes under its own heading, as PROCESS.md says: text after a
+  section with no heading of its own would be sent as part of it.
 - The text is the section with the blank lines around it removed (Python's
   `strip()`); Windows line endings (`\r\n`, which GitHub keeps for text typed
   in the browser) are read as `\n`. Every other byte goes to App Store
@@ -111,10 +143,28 @@ saying why. Nothing is invented, trimmed, or reworded.
   `- ` or `1. ` list lines (Apple shows them as typed).
 - Refused, with the reason: a missing, duplicated, or empty section; a
   placeholder (`TBD`, `TODO`, `FIXME`, `XXX`, `lorem ipsum`, any case); a
-  code block, horizontal rule, or setext underline in a section; Markdown
-  GitHub renders but Apple would show as typed or hide from Joe (`**`, `__`,
-  `` ` ``, a `](` link, `<!--` comment, `<br`); What's New over 4000
-  characters (App Store Connect Help: "Limited to 4000 characters").
+  code block, horizontal rule, or setext underline in a section; What's New
+  over 4000 characters (App Store Connect Help: "Limited to 4000
+  characters").
+- Also refused, in either section, is Markdown or HTML GitHub renders but
+  Apple would show as typed or hide from Joe. The line names what was found
+  and its line number in the description:
+  - HTML: `<` followed by a letter, `/`, or `!` (tags, `<details>`, `<br>`,
+    `</p>`, and `<!--` comments, which GitHub hides);
+  - an HTML entity: `&name;`, `&#123;`, or `&#x1F;`;
+  - a task-list box at the start of a list item: `- [ ]`, `* [x]`, `1. [X]`;
+  - a block quote: a line starting with `>`;
+  - a table: a line starting with `|`, or a separator such as `---|---`;
+  - `**`, `__`, `~~`, a backtick, or a `](` link;
+  - a backslash before Markdown punctuation (`\.`, `\*`, `\_`, `\\`, and so on);
+  - `*text*` or `_text_` emphasis (an opening mark before a non-space, a
+    closing one after a non-space, within one paragraph; `_` never inside a
+    word).
+- Plain store text passes: `-`, `•`, and numbered lists; `&` on its own
+  ("Tips & tricks"); a lone `*` or `_` ("5 * 3", "snake_case_word", a
+  footnote star); `<3` and "a < b"; arithmetic; emoji; a URL written as
+  plain text; a backslash before a letter (`C:\Users`). A line that starts
+  with `>` or `|` is refused even when meant as plain text: reword it.
 - Everything else in the description (other sections, notes) is not read.
 
 Example (made up):
@@ -138,11 +188,22 @@ Fixed: seed packets sort by sowing date again.
 The upload, verify, and tag already happened and are kept. The run ends
 with exit 1 and one line:
 `ship: FAILED at prepare: uploaded, verified, and tagged; prepare failed at <step>: <reason>; run next: <toolkit>/bin/ship.sh <repo> --prepare-only`
-(with `--step <step>` kept when the run was one step). Fix the cause (the
+(with `--step <step>` kept when the run was one step). Just before that
+line comes all of `asc.py`'s error output, between
+`---- asc.py error output ----` and `----`, with the App Store Connect key's
+values replaced by `[redacted]`; the reason is its last line. Fix the cause (the
 reason is `asc.py`'s, or App Store Connect's own), then run that command:
 writes already made report "already set". A failure before any write (the
 version list, a version past preparing) says the same. A card that does not
 parse fails at preflight instead, before the build.
+
+What to Test is the last write. When it fails on a full run, the three App
+Store writes before it are done, and the line says so:
+`ship: FAILED at prepare: uploaded, verified, and tagged; the three App Store writes (create-version, whats-new, attach-build) succeeded; prepare failed at what-to-test: <Apple's reason>; run next: <toolkit>/bin/ship.sh <repo> --prepare-only --step what-to-test`.
+(A `--step what-to-test` run that fails makes no claim about the other
+writes.) Just before that line it prints the Ship Card's What to Test,
+exactly, so Joe can paste it by hand instead (TestFlight → the build → Test
+Details).
 
 `--no-upload` stops after export and keeps the `.ipa` and its `ship.json`
 (app, bundle id, commit, version, build, sha256, size) in
@@ -204,9 +265,9 @@ unbound variable), the exit trap prints a FAILED line and exits 1.
 | build | The engine's backend makes an `.xcarchive` from the scratch copy (Godot below) | any backend check |
 | export | `xcodebuild -exportArchive`, method `app-store-connect`, destination `export` (nothing leaves the Mac), automatic signing with `ship.teamId`. Distribution signing is cloud-managed: the export signs in with the App Store Connect key when one is configured, taking a separate signing key from `~/.config/asc/signing.json` (or `ASC_SIGNING_CONFIG`; same shape as `config.json`) when that file exists, else the everyday key; a key that is configured but cannot be loaded stops the export; if Apple refuses the key (cloud signing needs an Admin key) it tries again with the Xcode account from Xcode's Accounts settings; reads the `.ipa`'s own `Info.plist` | the export fails; it makes no `.ipa` or more than one; the `.ipa`'s bundle id, version, or build is not the source's |
 | upload | Checks the `.ipa`'s sha256 against `ship.json`, writes the upload marker, then `xcrun altool --upload-package <ipa> --api-key … --api-issuer … --p8-file-path … --output-format json` | altool fails |
-| verify | Polls `asc.py builds` every 60 s until the build shows `VALID` | the build shows `INVALID` or `FAILED`; or it is not `VALID` after `ship.verifyTimeoutMinutes` (default 60), with the last state seen, the commit, and the `--verify-only` command |
+| verify | Polls `asc.py builds` every 60 s until the build shows `VALID` | the build shows `INVALID` or `FAILED`; or it is not `VALID` after `ship.verifyTimeoutMinutes` (default 60), with the last state seen, the commit, and the `--verify-only` command (on a `--prepare` run: the `--verify-only` command, then the `--prepare-only` command, both in full) |
 | tag | Pushes a lightweight `v<version>` tag on the shipped commit, updates the local copy, and deletes the upload marker | the push fails |
-| prepare | Only with `--prepare` or `--prepare-only` (above): creates the version, sets What's New from the Ship Card, attaches the build; never submits | any write fails (the line says upload, verify, and tag were kept, and names the `--prepare-only` command); the version is past preparing. The Ship Card is read and checked in preflight, which fails when gh cannot read the release PR, its merge commit is not HEAD, or the card does not parse |
+| prepare | Only with `--prepare` or `--prepare-only` (above): creates the version, sets What's New from the Ship Card, attaches the build, sets the build's TestFlight What to Test from the Ship Card; never submits | any write fails (the line says upload, verify, and tag were kept, and names the `--prepare-only` command); the version is past preparing. The Ship Card is read and checked in preflight, which fails when gh cannot read the release PR or its edit history, its merge commit is not HEAD, its description was edited after the merge (unless `--accept-card-edit`), or the card does not parse |
 | report | One line: app, version, build, commit, `.ipa` size, and what was done (`REHEARSAL` for `--rehearse`, which skips upload, verify, and tag); after prepare, the block for Joe | |
 
 Scratch builds live in `~/Library/Caches/app-toolkit/ship/run-<App>.*` and are
@@ -345,11 +406,19 @@ on a dirty tree, a preflight check, failing tests, a build check, and an
 flag beside it; the privacy check runs on a real Godot 4.7 export's manifest
 (`tests/fixtures/`) and on copies missing each required reason; the tag, lock, and cleanup cases run for
 real against the temp repo; the prepare cases (a fake `asc.py` that keeps
-versions, text, and attached builds, and a fake `gh pr view`) prove the order
-of the writes, `--yes` on each, the text reaching `asc.py` byte for byte,
-"already set" on a re-run with no second version, single-step mode, the
-failure line and its retry command, the `--prepare-only` preflight, every
-card refusal, the everyday key, and that no run calls `asc.py submit`; and no
+versions, text, and attached builds and writes `--status-file`, and a fake
+`gh pr view` and `gh api graphql`) prove the order
+of the four writes, `--yes` on each, both texts reaching `asc.py` byte for
+byte, "already set" on a re-run with no second version, single-step mode
+(`--step what-to-test` included), the failure line and its retry command
+(What to Test's own line, its `--step what-to-test` retry, and the text
+printed to paste), the `--prepare-only` preflight, every
+card refusal (each markup pattern, with its line number) and a pass for each
+kind of plain store text, the edit-history rule (not edited, edited before
+the merge, edited after it with and without `--accept-card-edit`, and an
+unreadable history), "already set" that card text cannot forge, a replaced
+build, the full scrubbed error output, the verify-timeout hint of a
+`--prepare` run, the everyday key, and that no run calls `asc.py submit`; and no
 run may print a credential value. On macOS it runs `bin/ship.sh`
 with `/bin/bash`, so the smallest-config case (empty `requiredInProject`, no
 `editorPlugins` or `presetOptions`) proves the bash 3.2 expansions; on CI's

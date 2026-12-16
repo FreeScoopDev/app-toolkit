@@ -393,7 +393,7 @@ class WriteTests(unittest.TestCase):
         sub = next(a for a in parser._actions if isinstance(a, asc.argparse._SubParsersAction))
         writes = {n for n, p in sub.choices.items() if p.get_default("write")}
         self.assertEqual(writes, {"create-version", "set-whats-new", "set-promo-text", "attach-build", "start-build",
-                                  "submit", "achievements", "leaderboards"})
+                                  "submit", "achievements", "leaderboards", "set-what-to-test"})
         for name, p in sub.choices.items():
             flags = {s for a in p._actions for s in a.option_strings}
             self.assertIn("--dry-run", flags, name)
@@ -608,6 +608,156 @@ class WriteTests(unittest.TestCase):
         code, _, _, fake = run(argv, gone)
         self.assertEqual((code, fake.writes()), (1, []))
 
+    # --- TestFlight What to Test ---
+    def wtt_routes(self, loc_list=None, builds=None):
+        if builds is None:
+            builds = [item("builds", "B1", version="41")]
+        if loc_list is None:
+            loc_list = [item("betaBuildLocalizations", "T1", locale="en-US", whatsNew="Old steps")]
+        return [APP, ("GET", "/v1/builds?", {"data": builds}),
+                ("GET", "/v1/builds/B1/betaBuildLocalizations", {"data": loc_list}),
+                ("PATCH", "/v1/betaBuildLocalizations/", {"data": {"id": "T1"}}),
+                ("POST", "/v1/betaBuildLocalizations", {"data": {"id": "T9"}})]
+
+    def test_what_to_test_reads_each_locale(self):
+        locs2 = [item("betaBuildLocalizations", "T2", locale="fr-FR", whatsNew="Testez"),
+                 item("betaBuildLocalizations", "T1", locale="en-US", whatsNew="Old steps")]
+        code, out, _, fake = run(["what-to-test", "com.x.app", "--build", "41", "--version", "2.0"], self.wtt_routes(locs2))
+        self.assertEqual((code, fake.writes()), (0, []))
+        self.assertLess(out.index("en-US:"), out.index("fr-FR:"))
+        self.assertIn("| Old steps", out)
+        self.assertIn("| Testez", out)
+        self.assertIn("filter[app]=A1&filter[version]=41&limit=200&filter[preReleaseVersion.version]=2.0", fake.calls[1][1])
+        self.assertEqual(fake.calls[2][1], BASE + "/v1/builds/B1/betaBuildLocalizations?limit=200")
+
+    def test_set_what_to_test_patches_the_existing_locale(self):
+        argv = ["set-what-to-test", "com.x.app", "--build", "41", "--text", "New steps"]
+        code, out, err, fake = run(argv, self.wtt_routes())
+        self.assertEqual((code, fake.writes()), (3, []))
+        self.assertIn("| Old steps", out)
+        self.assertIn("| New steps", out)
+        self.assertIn("--yes", err)
+        code, out, _, fake = run(argv + ["--yes"], self.wtt_routes())
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.writes(), [("PATCH", BASE + "/v1/betaBuildLocalizations/T1", {"data": {
+            "type": "betaBuildLocalizations", "id": "T1", "attributes": {"whatsNew": "New steps"}}})])
+        self.assertIn("updated", out)
+
+    def test_set_what_to_test_posts_a_missing_locale(self):
+        argv = ["set-what-to-test", "com.x.app", "--build", "41", "--locale", "fr-FR", "--text", "Testez", "--yes"]
+        code, _, _, fake = run(argv, self.wtt_routes())
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.writes(), [("POST", BASE + "/v1/betaBuildLocalizations", {"data": {
+            "type": "betaBuildLocalizations", "attributes": {"locale": "fr-FR", "whatsNew": "Testez"},
+            "relationships": {"build": {"data": {"type": "builds", "id": "B1"}}}}})])
+        code, _, _, fake = run(argv[:4] + ["--locale", "en-US", "--text", "Steps", "--yes"], self.wtt_routes([]))
+        self.assertEqual(code, 0)
+        self.assertEqual([(m, b["data"]["attributes"]) for m, _, b in fake.writes()],
+                         [("POST", {"locale": "en-US", "whatsNew": "Steps"})])
+
+    def test_set_what_to_test_sends_the_text_byte_for_byte(self):
+        text = '- First, "quoted" and \'single\' 🚀\r\n  $HOME and back\\slash\n--yes is text\n\n'
+        path = os.path.join(self.tmp.name, "wt.txt")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        for given in (["--file", path], ["--text=" + text]):
+            code, _, _, fake = run(["set-what-to-test", "com.x.app", "--build", "41"] + given + ["--yes"], self.wtt_routes())
+            self.assertEqual(code, 0, given)
+            self.assertEqual(fake.writes()[0][2]["data"]["attributes"]["whatsNew"], text, given)
+        # No local length limit: a long text goes to Apple, which decides.
+        code, _, _, fake = run(["set-what-to-test", "com.x.app", "--build", "41", "--text", "x" * 10000, "--yes"],
+                               self.wtt_routes())
+        self.assertEqual((code, len(fake.writes())), (0, 1))
+
+    def test_set_what_to_test_guards(self):
+        base = ["set-what-to-test", "com.x.app", "--build", "41"]
+        # Already the same text: no write, says so (ship.sh reads "already matches").
+        code, out, _, fake = run(base + ["--text", "Old steps", "--yes"], self.wtt_routes())
+        self.assertEqual((code, fake.writes()), (0, []))
+        self.assertIn("already matches", out)
+        # Text that differs only by a trailing newline is not the same text.
+        code, _, _, fake = run(base + ["--text", "Old steps\n", "--yes"], self.wtt_routes())
+        self.assertEqual((code, len(fake.writes())), (0, 1))
+        # Empty text: refused before any request.
+        for empty in ("", "  \n\t"):
+            code, _, err, fake = run(base + ["--text=" + empty, "--yes"], self.wtt_routes())
+            self.assertEqual((code, fake.calls), (2, []), repr(empty))
+            self.assertIn("empty", err)
+        code, _, _, fake = run(base + ["--file", self.file("\n\n", "empty.txt"), "--yes"], self.wtt_routes())
+        self.assertEqual((code, fake.calls), (2, []))
+        # No build with that number; several (then --version is needed).
+        code, _, err, fake = run(base + ["--text", "x", "--yes"], self.wtt_routes(builds=[item("builds", "B7", version="410")]))
+        self.assertEqual((code, fake.writes()), (1, []))
+        self.assertIn("no build 41", err)
+        two = [item("builds", "B1", version="41"), item("builds", "B2", version="41")]
+        code, _, err, fake = run(base + ["--text", "x", "--yes"], self.wtt_routes(builds=two))
+        self.assertEqual((code, fake.writes()), (1, []))
+        self.assertIn("--version", err)
+        code, _, err, fake = run(base + ["--version", "2.0", "--text", "x", "--yes"], self.wtt_routes(builds=two))
+        self.assertEqual((code, fake.writes()), (1, []))
+        # Several locales and no --locale; no locale at all and no --locale.
+        several = [item("betaBuildLocalizations", "T1", locale="en-US", whatsNew="a"),
+                   item("betaBuildLocalizations", "T2", locale="fr-FR", whatsNew="b")]
+        code, _, err, fake = run(base + ["--text", "x", "--yes"], self.wtt_routes(several))
+        self.assertEqual((code, fake.writes()), (2, []))
+        self.assertIn("en-US, fr-FR", err)
+        self.assertIn("--locale", err)
+        code, _, err, fake = run(base + ["--text", "x", "--yes"], self.wtt_routes([]))
+        self.assertEqual((code, fake.writes()), (2, []))
+        self.assertIn("no What to Test localization yet; name the locale to add with --locale", err)
+        # --locale picks one of several.
+        code, _, _, fake = run(base + ["--locale", "fr-FR", "--text", "x", "--yes"], self.wtt_routes(several))
+        self.assertEqual((code, [u for _, u, _ in fake.writes()]), (0, [BASE + "/v1/betaBuildLocalizations/T2"]))
+        # --text and --file together, or neither, is a usage error.
+        for argv in (base + ["--text", "x", "--file", self.file("y")], base):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                asc.main(argv, env={}, send=Fake([]), out=io.StringIO())
+
+    def test_status_file_says_changed_or_unchanged(self):
+        """ship.sh decides "already set" from --status-file, not from the
+        output, which echoes the text being set."""
+        status = os.path.join(self.tmp.name, "status.txt")
+
+        def run_status(argv, routes):
+            if os.path.exists(status):
+                os.remove(status)
+            code, _, _, _ = run(argv + ["--status-file", status, "--yes"], routes)
+            with open(status, encoding="utf-8") as f:
+                return code, f.read()
+        wn = ["set-whats-new", "com.x.app", "2.0", "--file"]
+        patch = ("PATCH", "/v1/appStoreVersionLocalizations/L1", {"data": {"id": "L1"}})
+        self.assertEqual(run_status(wn + [self.file("New notes")], [APP, version(), locs(), patch]), (0, "changed\n"))
+        # Text that only quotes the phrase is still a change.
+        self.assertEqual(run_status(wn + [self.file("Old notes already matches")], [APP, version(), locs(), patch]),
+                         (0, "changed\n"))
+        self.assertEqual(run_status(wn + [self.file("Old notes", "same.txt")], [APP, version(), locs()]), (0, "unchanged\n"))
+        ab = ["attach-build", "com.x.app", "2.0", "--build", "41"]
+        self.assertEqual(run_status(ab, self.build_routes()), (0, "changed previous=40\n"))
+        self.assertEqual(run_status(ab, self.build_routes(attached=None)), (0, "changed previous=none\n"))
+        self.assertEqual(run_status(ab, self.build_routes(attached="B1")), (0, "unchanged\n"))
+        wt = ["set-what-to-test", "com.x.app", "--build", "41", "--text"]
+        self.assertEqual(run_status(wt + ["New steps"], self.wtt_routes()), (0, "changed\n"))
+        self.assertEqual(run_status(wt + ["Old steps"], self.wtt_routes()), (0, "unchanged\n"))
+        self.assertEqual(run_status(["set-what-to-test", "com.x.app", "--build", "41", "--locale", "fr-FR", "--text", "T"],
+                                    self.wtt_routes()), (0, "changed\n"))
+        # A refused write leaves no status.
+        os.remove(status)
+        code, _, _, _ = run(wn + [self.file("New notes"), "--status-file", status, "--yes"],
+                            [APP, version("READY_FOR_DISTRIBUTION"), locs()])
+        self.assertEqual((code, os.path.exists(status)), (1, False))
+
+    def test_set_what_to_test_shows_apples_refusal(self):
+        def refuse(body):
+            raise asc.Fail(asc.describe_http_error("PATCH", BASE + "/v1/betaBuildLocalizations/T1", 409,
+                                                   json.dumps({"errors": [{"code": "ENTITY_ERROR.ATTRIBUTE.INVALID",
+                                                                           "detail": "whatsNew is too long"}]})), 1)
+        routes = self.wtt_routes()
+        routes[3] = ("PATCH", "/v1/betaBuildLocalizations/", refuse)
+        code, out, err, fake = run(["set-what-to-test", "com.x.app", "--build", "41", "--text", "x", "--yes"], routes)
+        self.assertEqual((code, len(fake.writes())), (1, 1))
+        self.assertIn("ENTITY_ERROR.ATTRIBUTE.INVALID: whatsNew is too long", err.splitlines()[-1])
+        self.assertNotIn("updated", out)
+
     def test_limit_is_bounded(self):
         for bad in ("0", "201", "x"):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -795,6 +945,9 @@ class DryRunTests(unittest.TestCase):
                                "PATCH " + BASE + "/v1/appStoreVersionLocalizations/{localization-id}"),
             "attach-build": (["attach-build", "com.x.app", "2.0", "--build", "41"],
                              "PATCH " + BASE + "/v1/appStoreVersions/{version-id}/relationships/build"),
+            "what-to-test": (["what-to-test", "com.x.app", "--build", "41"], None),
+            "set-what-to-test": (["set-what-to-test", "com.x.app", "--build", "41", "--file", text],
+                                 "POST " + BASE + "/v1/betaBuildLocalizations"),
             "start-build": (["start-build", "com.x.app", "Release Flow"], "POST " + BASE + "/v1/ciBuildRuns"),
             "submit": (["submit", "com.x.app", "2.0", "--build", "41"],
                        "PATCH " + BASE + "/v1/reviewSubmissions/{review-submission-id}"),

@@ -14,6 +14,7 @@ only inside this process: they are never printed, never put in the
 environment of anything but altool, and every value is scrubbed from the
 tool output this prints.
 """
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -549,11 +550,51 @@ HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 FENCE = re.compile(r"^ {0,3}(```|~~~)")
 RULE = re.compile(r"^ {0,3}(=+|-{3,}|\*{3,}|_{3,})[ \t]*$")
 PLACEHOLDER = re.compile(r"\b(?:TBD|TODO|FIXME|XXX)\b|lorem ipsum", re.I)
-# Markdown GitHub renders but App Store Connect would show as typed, or hide
-# from Joe: what he approved would not be what testers and customers see.
-MARKUP = (("<!--", "an HTML comment (hidden on GitHub, sent as typed)"), ("**", "bold Markdown (**)"),
-          ("__", "Markdown emphasis (__)"), ("`", "code Markdown (`)"), ("](", "a Markdown link"),
-          ("<br", "an HTML line break"))
+# Markdown and HTML GitHub renders but App Store Connect would show as typed,
+# or hide from Joe: what he approved would not be what testers and customers
+# see. Checked line by line, first match wins; each names what it found. Plain
+# store text passes: "-", "•" and numbered lists, "&" alone, a lone "*" or
+# "_" (5 * 3, snake_case, a footnote star), "<3", "a < b", emoji, URLs.
+MARKUP = (
+    (re.compile(r"<!--"), "an HTML comment (<!--, hidden on GitHub, sent as typed)"),
+    (re.compile(r"<[A-Za-z/!]"), "HTML (< followed by a letter, / or !)"),
+    (re.compile(r"&(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);"), "an HTML entity (&name; or &#123;)"),
+    (re.compile(r"^[ \t]*(?:[-*+]|[0-9]+[.)])[ \t]+\[[ xX]\]"), "a task-list box ([ ] or [x])"),
+    (re.compile(r"^[ \t]*>"), "a block quote (a line starting with >)"),
+    (re.compile(r"^[ \t]*\|"), "a table row (a line starting with |)"),
+    (re.compile(r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$"), "a table separator (---|---)"),
+    (re.compile(r"\*\*"), "bold Markdown (**)"),
+    (re.compile(r"__"), "Markdown emphasis (__)"),
+    (re.compile(r"~~"), "strikethrough Markdown (~~)"),
+    (re.compile(r"`"), "code Markdown (`)"),
+    (re.compile(r"\]\("), "a Markdown link (](...)"),
+    (re.compile(r"\\[!-/:-@\[-`{-~]"), "a Markdown backslash escape (\\ before punctuation)"),
+)
+# *text* and _text_ (CommonMark: an opening mark followed by a non-space, a
+# closing one after a non-space; "_" never inside a word). It may run over
+# several lines of one paragraph, so it is matched on the whole section.
+_PARA = r"(?:[^{m}\n]|\n(?![ \t]*\n))"
+EMPHASIS = (
+    (re.compile(r"\*(?=[^\s*])" + _PARA.format(m=r"*") + r"*?(?<=[^\s*])\*"), "Markdown emphasis (*text*)"),
+    (re.compile(r"(?<!\w)_(?=[^\s_])" + _PARA.format(m="_") + r"*?(?<=[^\s_])_(?!\w)"), "Markdown emphasis (_text_)"),
+)
+
+
+def markup_in(part, first_line):
+    """(line number, what) of the first markup in a section's lines, or None.
+    first_line is the description's line number of part[0]."""
+    hits = []
+    for n, line in enumerate(part):
+        for i, (pattern, what) in enumerate(MARKUP):
+            if pattern.search(line):
+                hits.append((first_line + n, i, what))
+                break
+    text = "\n".join(part)
+    for i, (pattern, what) in enumerate(EMPHASIS):
+        m = pattern.search(text)
+        if m:
+            hits.append((first_line + text.count("\n", 0, m.start()), len(MARKUP) + i, what))
+    return min(hits)[::2] if hits else None
 
 
 def card_sections(body):
@@ -595,9 +636,10 @@ def card_sections(body):
         m = PLACEHOLDER.search(text)
         if m:
             raise Fail(f"the Ship Card's \"{title}\" still has a placeholder ({m.group(0)})", 1)
-        for mark, what in MARKUP:
-            if mark in text:
-                raise Fail(f"the Ship Card's \"{title}\" has {what}; write it as the plain text Apple will show", 1)
+        hit = markup_in(part, start + 2)
+        if hit:
+            raise Fail(f"the Ship Card's \"{title}\" has {hit[1]} on line {hit[0]} of the description; "
+                       "write it as the plain text Apple will show", 1)
         found[key] = text
     if len(found["whats-new"]) > WHATS_NEW_MAX:
         raise Fail(f"the Ship Card's What's New is {len(found['whats-new'])} characters; App Store Connect "
@@ -623,12 +665,66 @@ def cmd_card(pr_json, sha, outdir):
     print(f"CARD_PR={q(str(pr.get('number')))}")
 
 
+# The card must be the text Joe merged. GitHub keeps a pull request's
+# description edits: on the GraphQL PullRequest object (the Comment
+# interface), lastEditedAt ("the moment the editor made the last edit") and
+# userContentEdits (each with editedAt). ship.sh reads them, after the body,
+# with EDITS_QUERY; an edit at or after mergedAt stops preflight unless Joe
+# accepted it (--accept-card-edit). History that cannot be read stops it too.
+EDITS_QUERY = ("query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) "
+               "{ pullRequest(number: $number) { number mergedAt lastEditedAt "
+               "userContentEdits(first: 100) { totalCount nodes { editedAt } } } } }")
+
+
+def _when(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def cmd_card_edits(edits_json, accept):
+    """Reads gh api graphql's answer to EDITS_QUERY. Prints CARD_EDITED_AT and
+    CARD_MERGED_AT (empty edit time when the card was not edited after the
+    merge); stops when it was, unless accept is "yes"."""
+    try:
+        doc = json.loads(Path(edits_json).read_text(encoding="utf-8"))
+        if doc.get("errors"):
+            raise ValueError(doc["errors"][0].get("message", "GraphQL errors"))
+        pr = doc["data"]["repository"]["pullRequest"]
+        merged = pr["mergedAt"]
+        edits = pr["userContentEdits"]
+        nodes, total = edits["nodes"], edits["totalCount"]
+        if not isinstance(nodes, list) or not isinstance(total, int) or total > len(nodes):
+            raise ValueError(f"{total} edits listed, {len(nodes) if isinstance(nodes, list) else 'none'} read")
+        times = [t for t in [pr["lastEditedAt"]] + [n["editedAt"] for n in nodes] if t is not None]
+        merged_at = _when(merged)
+        latest = max(times, key=_when) if times else None
+        after = latest is not None and _when(latest) >= merged_at
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise Fail(f"cannot read the release PR's edit history from GitHub ({e}); not using a card that may have "
+                   "been edited after the merge", 1)
+    if after and accept != "yes":
+        raise Fail(f"the Ship Card was edited after the merge (last edit {latest}, merged {merged}); check the "
+                   "description is still what Joe approved, then run again with --accept-card-edit", 1)
+    print(f"CARD_EDITED_AT={q(latest if after else '')}")
+    print(f"CARD_MERGED_AT={q(merged)}")
+
+
 # --- upload ------------------------------------------------------------------
 
-def credentials():
+def asc_module():
+    """The toolkit's own bin/asc.py, loaded as a module (never SHIP_ASC's)."""
     spec = importlib.util.spec_from_file_location("asc", TOOLKIT / "bin" / "asc.py")
     asc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(asc)
+    return asc
+
+
+def cmd_editable(state):
+    """yes when asc.py's EDITABLE_STATES (the one list) holds state, else no."""
+    print("yes" if state in asc_module().EDITABLE_STATES else "no")
+
+
+def credentials():
+    asc = asc_module()
     try:
         return asc.load_credentials(os.environ)
     except asc.Fail as e:
@@ -649,9 +745,7 @@ def signing_credentials():
     path = signing_config_path()
     if path is None:
         return credentials()
-    spec = importlib.util.spec_from_file_location("asc", TOOLKIT / "bin" / "asc.py")
-    asc = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(asc)
+    asc = asc_module()
     try:
         return asc.load_credentials({"ASC_CONFIG": path})
     except asc.Fail as e:
@@ -673,6 +767,22 @@ def scrub(text, secrets):
     for s in secrets:
         text = text.replace(s, "[redacted]")
     return text
+
+
+def cmd_scrub_file(path):
+    """A file's text with the everyday key's values replaced by [redacted]
+    (asc.py's error output, shown in full on a failed prepare write). If the
+    key cannot be loaded to scrub with, the text is withheld."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise Fail(f"cannot read {path} ({e})", 1)
+    try:
+        secrets = secrets_of(credentials())
+    except Fail:
+        print("(output withheld: the App Store Connect key could not be loaded to scrub it)")
+        return
+    sys.stdout.write(scrub(text, secrets))
 
 
 def cmd_creds_check():
@@ -773,6 +883,10 @@ def main(argv):
         "asc-listed": (1, lambda: cmd_asc_listed(*args)),
         "asc-version-state": (2, lambda: cmd_asc_version_state(*args)),
         "card": (3, lambda: cmd_card(*args)),
+        "card-edits": (2, lambda: cmd_card_edits(*args)),
+        "edits-query": (0, lambda: print(EDITS_QUERY)),
+        "editable": (1, lambda: cmd_editable(*args)),
+        "scrub-file": (1, lambda: cmd_scrub_file(*args)),
         "kept-stale": (3, lambda: cmd_kept_stale(*args)),
         "creds-check": (0, cmd_creds_check),
         "upload": (1, lambda: cmd_upload(*args)),

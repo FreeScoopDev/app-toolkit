@@ -176,11 +176,15 @@ sys.exit(code)
 EOF
 
 # asc.py: builds prints the table the real one prints, from FAKE_ASC_BUILDS;
-# versions, create-version, set-whats-new and attach-build keep their state in
-# FAKE_ASC_STATE and print the lines the real ones print. A write without
-# --yes exits 3, as the real one does; FAKE_ASC_FAIL_WRITE=<command> makes
-# that write fail the way App Store Connect refuses one. Every call is logged,
-# with the config file asc.py would read its key from.
+# versions, create-version, set-whats-new, attach-build and set-what-to-test
+# (keyed by build number) keep their state in
+# FAKE_ASC_STATE and print the lines the real ones print, the text being set
+# included ("    | " lines), and write --status-file as the real ones do. A
+# write without --yes exits 3, as the real one does;
+# FAKE_ASC_FAIL_WRITE=<command> makes that write fail the way App Store
+# Connect refuses one, with several lines of errors (one naming the key id,
+# which ship.sh must scrub). Every call is logged, with the config file
+# asc.py would read its key from.
 cat >"$FB/asc.py" <<'EOF'
 import os, sys
 a = sys.argv[1:]
@@ -192,6 +196,13 @@ assert a[1] == os.environ["FAKE_BUNDLE"], a
 st = os.environ["FAKE_ASC_STATE"]
 def opt(name):
     return a[a.index(name) + 1]
+def status(text):
+    if "--status-file" in a:
+        open(opt("--status-file"), "w").write(text + "\n")
+def echo(data):
+    print("to:")
+    for line in data.decode("utf-8").split("\n"):
+        print("    | " + line)
 if a[0] == "builds":
     print("BUILD  STATE       EXPIRED  UPLOADED                   COMMIT")
     for line in reversed(open(os.environ["FAKE_ASC_BUILDS"]).read().split("\n")):
@@ -207,16 +218,17 @@ if a[0] == "versions":
             v, s = line.split()
             print(f"{v:<7}  IOS       {s:<22}  MANUAL   2026-12-16T10:00:00-08:00")
     sys.exit(0)
-if a[0] not in ("create-version", "set-whats-new", "attach-build", "submit"):
+if a[0] not in ("create-version", "set-whats-new", "attach-build", "set-what-to-test", "submit"):
     sys.exit("fake asc.py: unexpected " + " ".join(a))
-version = a[2]
+version = opt("--version") if a[0] == "set-what-to-test" else a[2]
 print("Will change:")
 print("  " + a[0] + " " + version)
 if "--yes" not in a:
     print("Nothing was sent. Run again with --yes to make this change.", file=sys.stderr)
     sys.exit(3)
 if os.environ.get("FAKE_ASC_FAIL_WRITE") == a[0]:
-    print(f"PATCH https://api.appstoreconnect.apple.com/v1/x was refused with HTTP 409.\n  ENTITY_ERROR: fake refusal of {a[0]}", file=sys.stderr)
+    print(f"PATCH https://api.appstoreconnect.apple.com/v1/x was refused with HTTP 409.\n"
+          f"  (sent with key {os.environ['ASC_KEY_ID']})\n\n  ENTITY_ERROR: fake refusal of {a[0]}", file=sys.stderr)
     sys.exit(1)
 if a[0] == "create-version":
     open(os.path.join(st, "versions"), "a").write(f"{version} PREPARE_FOR_SUBMISSION\n")
@@ -226,23 +238,47 @@ elif a[0] == "set-whats-new":
     path = os.path.join(st, "whats-new-" + version)
     if os.path.exists(path) and open(path, "rb").read() == data.strip():
         print(f"What's New for en-US already matches {opt('--file')}. Nothing to do.")
+        status("unchanged")
     else:
+        echo(data)
         open(path, "wb").write(data)
         print("What's New updated.")
+        status("changed")
+elif a[0] == "set-what-to-test":
+    data = open(opt("--file"), "rb").read()
+    path = os.path.join(st, "what-to-test-" + opt("--build"))
+    if os.path.exists(path) and open(path, "rb").read() == data:
+        print("What to Test for en-US already matches. Nothing to do.")
+        status("unchanged")
+    else:
+        echo(data)
+        open(path, "wb").write(data)
+        print("What to Test for en-US updated.")
+        status("changed")
 elif a[0] == "attach-build":
     path = os.path.join(st, "attached-" + version)
-    if os.path.exists(path) and open(path).read() == opt("--build"):
+    was = open(path).read() if os.path.exists(path) else "none"
+    if was == opt("--build"):
         print(f"Build {opt('--build')} is already attached to {version}. Nothing to do.")
+        status("unchanged")
     else:
         open(path, "w").write(opt("--build"))
         print(f"Build {opt('--build')} attached to {version}.")
+        status(f"changed previous={was}")
 EOF
 
 # gh: the release PR lookup in release-build-check.sh, from FAKE_GH_PRS.
 # gh pr view: the release PR's number, description and merge commit, from
-# FAKE_GH_VIEW (FAKE_GH_VIEW_FAIL makes it fail).
+# FAKE_GH_VIEW (FAKE_GH_VIEW_FAIL makes it fail). gh api graphql: the
+# description's edit history, from FAKE_GH_EDITS (FAKE_GH_EDITS_FAIL makes
+# it fail).
 cat >"$FB/gh" <<'EOF'
 #!/usr/bin/env bash
+if [ "$1 $2" = "api graphql" ]; then
+  echo "gh $*" >>"$FAKE_LOG"
+  [ -z "${FAKE_GH_EDITS_FAIL:-}" ] || { echo "HTTP 502: Bad Gateway (https://api.github.com/graphql)" >&2; exit 1; }
+  cat "$FAKE_GH_EDITS"; exit 0
+fi
 if [ "$1 $2" = "pr view" ]; then
   echo "gh $*" >>"$FAKE_LOG"
   [ -z "${FAKE_GH_VIEW_FAIL:-}" ] || { echo "GraphQL: Could not resolve to a PullRequest" >&2; exit 1; }
@@ -252,7 +288,7 @@ q=""; while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && q="$2"; shift; done
 jq -r "$q" "$FAKE_GH_PRS"
 EOF
 chmod +x "$FB"/*
-export FAKE_BUNDLE="com.example.shiptest" FAKE_GH_PRS="$T/prs.json" FAKE_GH_VIEW="$T/pr-view.json"
+export FAKE_BUNDLE="com.example.shiptest" FAKE_GH_PRS="$T/prs.json" FAKE_GH_VIEW="$T/pr-view.json" FAKE_GH_EDITS="$T/pr-edits.json"
 export FAKE_ASC_STATE="$T/asc-state" FAKE_ASC_ENV="$T/asc-env.log"
 mkdir -p "$FAKE_ASC_STATE"; : >"$FAKE_ASC_STATE/versions"; : >"$FAKE_ASC_ENV"
 
@@ -736,6 +772,7 @@ B=$(uploads)
 FAKE_PROCESSED_STATE=PROCESSING ship "$A" --upload-only "$KEPT"
 if [[ $CODE -eq 1 ]] && grep -q '^ship: FAILED at verify: build 9 not VALID after [0-9]* s; last state seen: PROCESSING' <<<"$(tail -n 1 <<<"$OUT")" \
    && grep -q -F "run next, with HEAD still at $B9: $K/bin/ship.sh $A --verify-only" <<<"$(tail -n 1 <<<"$OUT")" \
+   && ! grep -q -e "--prepare-only" <<<"$(tail -n 1 <<<"$OUT")" \
    && [[ $(uploads) -eq $((B + 1)) && "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$NEW" ]]; then
   ok "ship: an --upload-only retry after a failed upload uploads; verify times out with the last state it saw, and does not tag"
 else bad "ship: retry and verify timeout (exit $CODE, uploads $B -> $(uploads)): $(tail -n 3 <<<"$OUT")"; fi
@@ -857,6 +894,19 @@ if sys.argv[4] == "crlf":
     body = body.replace("\n", "\r\n")
 json.dump({"number": 77, "body": body, "mergeCommit": {"oid": sys.argv[2]}}, open(sys.argv[3], "w"))
 PY2
+  set_edits null
+}
+# set_edits <lastEditedAt|null> [editedAt...]: the fake gh's edit history of
+# the release PR's description, merged at 2026-12-16T10:00:00Z.
+MERGED_AT="2026-12-16T10:00:00Z"
+set_edits() {
+  python3 - "$FAKE_GH_EDITS" "$MERGED_AT" "$@" <<'PY2'
+import json, sys
+last = None if sys.argv[3] == "null" else sys.argv[3]
+nodes = [{"editedAt": t} for t in sys.argv[4:]]
+json.dump({"data": {"repository": {"pullRequest": {"number": 77, "mergedAt": sys.argv[2], "lastEditedAt": last,
+          "userContentEdits": {"totalCount": len(nodes), "nodes": nodes}}}}}, open(sys.argv[1], "w"))
+PY2
 }
 CARDS="$T/cards"; mkdir -p "$CARDS"
 # The approved text, with what a shell or a flag parser would mangle: quotes,
@@ -881,7 +931,7 @@ good_card() {
     printf '\n## QA cards\n- TODO: a card (outside the two sections, so not checked)\n'; } >"$1"
 }
 good_card "$CARDS/good.md"
-asc_writes() { grep -c -E '^asc (create-version|set-whats-new|attach-build|submit) ' "$FAKE_LOG" || true; }
+asc_writes() { grep -c -E '^asc (create-version|set-whats-new|attach-build|set-what-to-test|submit) ' "$FAKE_LOG" || true; }
 
 # Card checks, straight through lib/ship.py: each stops with one line and writes nothing.
 SHA_NOW=$(git -C "$A" rev-parse HEAD)
@@ -916,6 +966,80 @@ variant rule "s.replace(\"--yes is only\", \"---\n--yes is only\")";      card_f
 variant bold "s.replace(\"a rocket\", \"a **rocket**\")";                 card_fails "bold Markdown" "$CARDS/bold.md" 'bold Markdown'
 variant comment "s.replace(\"check the timer.\", \"check the timer. <!-- hidden -->\")"; card_fails "a hidden HTML comment" "$CARDS/comment.md" 'an HTML comment'
 variant link "s.replace(\"a rocket\", \"a [rocket](https://example.com)\")"; card_fails "a Markdown link" "$CARDS/link.md" 'a Markdown link'
+# Markup GitHub would render, each on line 14 of the description (inside
+# What's New, just before "--yes is only text here."); the line is named.
+# insert <name> <text>: the good card with <text> (a line or more) there.
+insert() {
+  python3 - "$CARDS/good.md" "$CARDS/$1.md" "$2" <<'PY2'
+import sys
+s = open(sys.argv[1], encoding="utf-8").read()
+assert "--yes is only text here." in s
+open(sys.argv[2], "w", encoding="utf-8").write(s.replace("--yes is only text here.", sys.argv[3] + "\n--yes is only text here."))
+PY2
+}
+while IFS='|' read -r name what text; do
+  insert "m-$name" "$(printf '%b' "$text")"
+  card_fails "$what is refused, naming its line" "$CARDS/m-$name.md" "has $what.* on line 14 of the description"
+done <<'LIST'
+tag|HTML|See <b>this</b> now.
+details|HTML|<details>
+close|HTML|Done.</p>
+bang|HTML|<!doctype html>
+task-open|a task-list box|- [ ] Water the beds
+task-x|a task-list box|* [x] Sow the seeds
+task-X|a task-list box|1. [X] Check the timer
+entity-name|an HTML entity|Tips &amp; tricks
+entity-dec|an HTML entity|A brace &#123; here
+entity-hex|an HTML entity|A sprout &#x1F331; here
+strike|strikethrough Markdown|The ~~old~~ timer
+quote|a block quote|> Quoted from the forum
+quote-indent|a block quote|  > Quoted, indented
+table|a table row|| Plant | Days |
+table-sep|a table separator|---|---
+table-sep2|a table separator| :--- | ---: 
+escape-dot|a Markdown backslash escape|1\\. is not a list
+escape-star|a Markdown backslash escape|\\*not emphasis\\*
+escape-under|a Markdown backslash escape|snake\\_case
+emph-star|Markdown emphasis (\*text\*)|An *italic* word
+emph-intra|Markdown emphasis (\*text\*)|Five*three*two
+emph-under|Markdown emphasis (_text_)|An _italic_ word
+LIST
+insert m-emph-lines $'*Starts here\nand ends here*'
+card_fails "*emphasis* over two lines of a paragraph is refused, naming the line it starts on" "$CARDS/m-emph-lines.md" 'Markdown emphasis (\*text\*) on line 14 of'
+variant m-wt "s.replace(\"2. Settings\", \"2. Settings <i>now</i>\")"
+card_fails "markup in What to Test is refused, naming its line" "$CARDS/m-wt.md" '"What to Test (TestFlight)" has HTML.* on line 18 of the description'
+# Ordinary store text is not markup: each passes and comes out exactly as written.
+card_passes() {  # card_passes <label> <body file> <line expected in What's New>
+  set_card "$2"; rm -rf "$T/cardout"; mkdir -p "$T/cardout"
+  local code=0 out; out=$(python3 "$K/lib/ship.py" card "$FAKE_GH_VIEW" "$SHA_NOW" "$T/cardout" 2>&1) || code=$?
+  if [[ $code -eq 0 ]] && grep -q -x -F -- "$3" "$T/cardout/whats-new.txt"; then ok "card: $1 passes"
+  else bad "card: $1 is refused or changed (exit $code): $out"; fi
+}
+while IFS='|' read -r name text; do
+  insert "p-$name" "$text"
+  card_passes "plain text: $text" "$CARDS/p-$name.md" "$text"
+done <<'LIST'
+dash|- A plain dash bullet
+dot|• A dot bullet
+num|3. A numbered item
+num-paren|4) Another numbered item
+amp|Tips & tricks for the garden
+amp-words|Salt & pepper, rock & roll
+times|5 * 3 = 15
+times-two|2 * 3 * 4 = 24
+snake|snake_case_word stays as typed
+snakes|my_file and your_file
+star-end|Free for a week*
+star-start|*Terms apply.
+under-lone|Use _ as a blank
+heart|I <3 the new beds
+less|If a < b, the timer wins
+greater|Watering 10 > 5 times a week
+arith|2 + 2 = 4, 10 - 3 = 7, 6 / 2 = 3
+emoji|Fresh look 🌱🎉
+url|See https://example.com/help/getting_started?a=1&b=2 for more
+path|Saved in C:\Users\garden
+LIST
 set_card "$CARDS/good.md"
 python3 - "$FAKE_GH_VIEW" <<'PY2'
 import json, sys
@@ -929,9 +1053,17 @@ set_card "$CARDS/good.md" crlf; rm -rf "$T/cardout"; mkdir -p "$T/cardout"
 python3 "$K/lib/ship.py" card "$FAKE_GH_VIEW" "$SHA_NOW" "$T/cardout" >/dev/null
 cmp -s "$T/cardout/whats-new.txt" "$CARDS/wn.exact" && cmp -s "$T/cardout/what-to-test.txt" "$CARDS/wt.exact" \
   && ok "card: both sections come out exactly as written (Windows line endings read as plain ones)" || bad "card: text changed: $(od -c "$T/cardout/whats-new.txt" | head -3)"
-# The two phrases ship.sh reads from asc.py's output are the real asc.py's.
-grep -q "already matches" "$K/bin/asc.py" && grep -q "is already attached" "$K/bin/asc.py" \
-  && ok "prepare: the 'already set' phrases ship.sh looks for are asc.py's own" || bad "prepare: asc.py no longer prints the phrases ship.sh looks for"
+# "Already set" comes from asc.py's --status-file, which the real asc.py
+# writes (tests/test_asc.py); ship.sh never reads it from asc.py's output.
+grep -q -- "--status-file" "$K/bin/asc.py" && ! grep -q -E "grep[^|]*already (matches|attached)" "$K/bin/ship.sh" \
+  && ok "prepare: ship.sh decides 'already set' from asc.py's --status-file, never its output" || bad "prepare: ship.sh still reads asc.py's output for 'already set'"
+# The editable version states are asc.py's EDITABLE_STATES alone.
+EXPECT_ED=$(cd "$K/bin" && PYTHONDONTWRITEBYTECODE=1 python3 -c 'import asc; print(" ".join(asc.EDITABLE_STATES))')
+GOT_ED=""; for st in $EXPECT_ED READY_FOR_DISTRIBUTION WAITING_FOR_REVIEW; do GOT_ED="$GOT_ED $st=$(python3 "$K/lib/ship.py" editable "$st")"; done
+if [[ -n "$EXPECT_ED" && "$GOT_ED" == "$(for st in $EXPECT_ED; do printf ' %s=yes' "$st"; done) READY_FOR_DISTRIBUTION=no WAITING_FOR_REVIEW=no" ]] \
+   && ! grep -q -e METADATA_REJECTED -e DEVELOPER_REJECTED -e INVALID_BINARY "$K/bin/ship.sh"; then
+  ok "prepare: the editable version states come from asc.py's EDITABLE_STATES only, not a copy in ship.sh"
+else bad "prepare: editable states: $GOT_ED; ship.sh: $(grep -n -e METADATA_REJECTED "$K/bin/ship.sh")"; fi
 
 # asc-version-state reads asc.py versions' table: the exact version and platform, NONE, or an error for two rows.
 VT=$'VERSION  PLATFORM  STATE                   RELEASE  CREATED\n1.2.0    MAC_OS    READY_FOR_DISTRIBUTION  MANUAL   x\n1.2.0    IOS       PREPARE_FOR_SUBMISSION  MANUAL   x\n1.2.01   IOS       READY_FOR_DISTRIBUTION  MANUAL   x'
@@ -948,14 +1080,16 @@ U_T=$(calls tests); U_A=$(calls asc); U_G=$(grep -c '^gh ' "$FAKE_LOG" || true)
 for c in "--prepare --rehearse" "--rehearse --prepare" "--prepare --no-upload" "--prepare --verify-only" \
          "--prepare --upload-only $T/somefolder" "--prepare --prepare-only" "--prepare-only --prepare" "--prepare --prepare" \
          "--prepare-only --rehearse" "--prepare-only --no-upload" "--prepare-only --verify-only" "--prepare-only --prepare-only" \
-         "--step whats-new" "--prepare --step whats-new" "--prepare-only --step what-to-test" "--prepare-only --step submit" \
-         "--prepare-only --step" "--prepare-only --step whats-new --step attach-build"; do
+         "--step whats-new" "--prepare --step whats-new" "--prepare --step what-to-test" "--prepare-only --step submit" \
+         "--prepare-only --step" "--prepare-only --step whats-new --step attach-build" \
+         "--accept-card-edit" "--rehearse --accept-card-edit" "--no-upload --accept-card-edit" "--verify-only --accept-card-edit" \
+         "--upload-only $T/somefolder --accept-card-edit" "--prepare-only --accept-card-edit --accept-card-edit"; do
   code=0; out=$(env SHIP_HOME="$T/shiphome" SHIP_LOCK_DIR="$T/lock" "$SHIP_BASH" "$K/bin/ship.sh" "$A" $c 2>&1) || code=$?
   [[ $code -eq 2 ]] && grep -q usage <<<"$out" || bad "ship: $c is not refused (exit $code): $out"
 done
 rmdir "$T/somefolder"
 [[ $(calls tests) -eq $U_T && $(calls asc) -eq $U_A && $(grep -c '^gh ' "$FAKE_LOG" || true) -eq $U_G ]] \
-  && ok "ship: --prepare with another mode, --prepare-only with another mode, and a bad or lone --step are usage errors, before anything runs" \
+  && ok "ship: --prepare with another mode, --prepare-only with another mode, a bad or lone --step, and --accept-card-edit outside --prepare and --prepare-only are usage errors, before anything runs" \
   || bad "ship: a refused prepare combination ran something"
 
 # A full ship with --prepare: build 15, with appleId and locale in app.json.
@@ -980,28 +1114,42 @@ NEWLOG=$(tail -n +$((L0 + 1)) "$FAKE_LOG")
 if [[ $CODE -eq 0 && $(uploads) -eq $((U0 + 1)) && "$(git -C "$T/origin.git" rev-parse refs/tags/v1.2.0)" == "$B15" ]] \
    && grep -q '^ship: prepare: passed' <<<"$OUT"; then ok "ship --prepare: uploads, verifies, tags, then prepares"
 else bad "ship --prepare (exit $CODE): $(tail -n 8 <<<"$OUT")"; fi
-ORDER=$(grep -E '^asc (versions|create-version|set-whats-new|attach-build|submit) ' <<<"$NEWLOG" | cut -d' ' -f2 | tr '\n' ' ')
-[[ "$ORDER" == "versions create-version set-whats-new attach-build " ]] && ok "ship --prepare: reads the versions, then creates the version, sets What's New, attaches the build, in that order" \
+ORDER=$(grep -E '^asc (versions|create-version|set-whats-new|attach-build|set-what-to-test|submit) ' <<<"$NEWLOG" | cut -d' ' -f2 | tr '\n' ' ')
+[[ "$ORDER" == "versions create-version set-whats-new attach-build set-what-to-test " ]] && ok "ship --prepare: reads the versions, then creates the version, sets What's New, attaches the build, sets What to Test, in that order" \
   || bad "ship --prepare: write order: $ORDER"
-[[ $(grep -E '^asc (create-version|set-whats-new|attach-build) ' <<<"$NEWLOG" | grep -c -- ' --yes$') -eq 3 ]] && ok "ship --prepare: each write is sent with --yes" || bad "ship --prepare: writes without --yes: $NEWLOG"
+[[ $(grep -E '^asc (create-version|set-whats-new|attach-build|set-what-to-test) ' <<<"$NEWLOG" | grep -c -E -- ' --yes( --status-file [^ ]+)?$') -eq 4 ]] && ok "ship --prepare: each write is sent with --yes" || bad "ship --prepare: writes without --yes: $NEWLOG"
 STAGES=$(grep -E '^ship: (tag: passed|prepare: started|prepare: passed|report: ShipTest)' <<<"$OUT" | sed -E 's/^ship: ([a-z]+: [a-zA-Z]+).*/\1/' | tr '\n' '|')
 [[ "$STAGES" == "tag: passed|prepare: started|prepare: passed|report: ShipTest|" ]] && ok "ship --prepare: prepare runs after the tag and before the report" || bad "ship --prepare: stage order $STAGES"
 cmp -s "$FAKE_ASC_STATE/whats-new-1.2.0" "$CARDS/wn.exact" && ok "ship --prepare: What's New reaches asc.py byte for byte (quotes, emoji, \$, backslash, leading dash, a line like --yes)" \
   || bad "ship --prepare: What's New changed: $(od -c "$FAKE_ASC_STATE/whats-new-1.2.0" | head -4)"
-grep -q -- "^asc set-whats-new com.example.shiptest 1.2.0 --file .* --locale en-US --yes$" <<<"$NEWLOG" && ok "ship --prepare: ship.locale is passed to set-whats-new" || bad "ship --prepare: locale: $(grep set-whats-new <<<"$NEWLOG")"
+grep -q -- "^asc set-whats-new com.example.shiptest 1.2.0 --file .* --locale en-US --yes --status-file [^ ]*$" <<<"$NEWLOG" && ok "ship --prepare: ship.locale is passed to set-whats-new" || bad "ship --prepare: locale: $(grep set-whats-new <<<"$NEWLOG")"
 [[ "$(cat "$FAKE_ASC_STATE/attached-1.2.0")" == 15 ]] && ok "ship --prepare: attaches the shipped build" || bad "ship --prepare: attached $(cat "$FAKE_ASC_STATE/attached-1.2.0")"
 EXPECT_SHOWN=$(sed 's/^/    | /' "$CARDS/wn.txt")
 grep -q -F -- "$EXPECT_SHOWN" <<<"$OUT" && [[ $(grep -n -F -- "    | --yes is only text here." <<<"$OUT" | head -n 1 | cut -d: -f1) -lt $(grep -n '^ship: prepare: whats-new: set' <<<"$OUT" | cut -d: -f1) ]] \
   && ok "ship --prepare: prints the exact What's New before setting it" || bad "ship --prepare: What's New not shown first: $(grep -n -e '    |' -e 'whats-new' <<<"$OUT")"
+cmp -s "$FAKE_ASC_STATE/what-to-test-15" "$CARDS/wt.exact" && ok "ship --prepare: What to Test reaches asc.py byte for byte, for the shipped build" \
+  || bad "ship --prepare: What to Test changed: $(od -c "$FAKE_ASC_STATE/what-to-test-15" 2>&1 | head -4)"
+grep -q -- "^asc set-what-to-test com.example.shiptest --build 15 --version 1.2.0 --file .* --locale en-US --yes --status-file [^ ]*$" <<<"$NEWLOG" \
+  && ok "ship --prepare: set-what-to-test gets the build, the version, and ship.locale" || bad "ship --prepare: set-what-to-test args: $(grep set-what-to-test <<<"$NEWLOG")"
+EXPECT_WT=$(sed 's/^/    | /' "$CARDS/wt.txt")
+grep -q -F -- "$EXPECT_WT" <<<"$OUT" && [[ $(grep -n -F -- "$(tail -n 1 <<<"$EXPECT_WT")" <<<"$OUT" | head -n 1 | cut -d: -f1) -lt $(grep -n '^ship: prepare: what-to-test: set' <<<"$OUT" | cut -d: -f1) ]] \
+  && ok "ship --prepare: prints the exact What to Test before setting it" || bad "ship --prepare: What to Test not shown first: $(grep -n -e '    |' -e 'what-to-test' <<<"$OUT")"
 for l in "^ship: prepare: create-version: created version 1.2.0$" "^ship: prepare: whats-new: set$" "^ship: prepare: attach-build: attached build 15$" \
-         "^ship: report:   filled in: version 1.2.0 exists; What's New set from release PR #77; build 15 attached$" \
-         "left for Joe: TestFlight -> build 15 -> Test Details -> What to Test" "Add for Review, and Submit. Nothing was submitted." \
+         "^ship: prepare: what-to-test: set$" \
+         "^ship: report:   filled in: version 1.2.0 exists; What's New set from release PR #77; build 15 attached; TestFlight What to Test set for build 15 from release PR #77$" \
+         "^ship: report:   left for Joe: review the version page, Add for Review, and Submit. Nothing was submitted.$" \
          "^ship: report:   https://appstoreconnect.apple.com/apps/1234567890/distribution/ios/version/inflight$"; do
   grep -q -- "$l" <<<"$OUT" || bad "ship --prepare: no line matching $l"
 done
-grep -q -F -- "$(sed 's/^/    | /' "$CARDS/wt.txt")" <<<"$OUT" && ok "ship --prepare: ends with the block for Joe: what is filled in, what is his, the link, and What to Test to paste" \
-  || bad "ship --prepare: What to Test not printed: $(tail -n 12 <<<"$OUT")"
+# What to Test is set, so the block for Joe no longer asks him to paste it.
+REPORT=$(sed -n '/^ship: report: App Store Connect/,$p' <<<"$OUT")
+if [[ -n "$REPORT" ]] && ! grep -q -e 'paste' -e '    | ' <<<"$REPORT"; then
+  ok "ship --prepare: ends with the block for Joe: what is filled in (What to Test included), what is his, and the link; nothing to paste"
+else bad "ship --prepare: report block: $REPORT"; fi
 grep -q "^gh pr view [0-9]* --repo " <<<"$NEWLOG" && ok "ship --prepare: reads the Ship Card of the release PR release-build-check found" || bad "ship --prepare: gh: $(grep '^gh' <<<"$NEWLOG")"
+[[ "$(grep -E '^gh (pr view|api graphql)' <<<"$NEWLOG" | cut -d' ' -f2 | tr '\n' ' ')" == "pr api " ]] && grep -q -- "-F number=[0-9][0-9]* .*lastEditedAt.*userContentEdits" <<<"$NEWLOG" \
+  && ! grep -q 'edited after the merge' <<<"$OUT" \
+  && ok "ship --prepare: reads the card's edit history after the card; not edited, no warning" || bad "ship --prepare: edit history: $(grep '^gh' <<<"$NEWLOG")"
 EVERY=$(cut -d' ' -f2 "$FAKE_ASC_ENV" | sort -u)
 [[ "$EVERY" == "$ASC_CONFIG" ]] && ok "ship --prepare: every asc.py call uses the everyday key's config, never signing.json" || bad "ship --prepare: asc.py configs: $EVERY"
 
@@ -1010,27 +1158,75 @@ C0=$(grep -c '^asc create-version ' "$FAKE_LOG")
 ship "$A" --prepare-only
 if [[ $CODE -eq 0 && $(grep -c '^asc create-version ' "$FAKE_LOG") -eq $C0 && $(grep -c '^1.2.0 ' "$FAKE_ASC_STATE/versions") -eq 1 ]] \
    && grep -q '^ship: prepare: create-version: already set (version 1.2.0 exists, PREPARE_FOR_SUBMISSION)$' <<<"$OUT" \
-   && grep -q '^ship: prepare: whats-new: already set$' <<<"$OUT" && grep -q '^ship: prepare: attach-build: already set (build 15)$' <<<"$OUT"; then
-  ok "ship --prepare-only again: no second version; existing version, matching text, and attached build are 'already set'"
+   && grep -q '^ship: prepare: whats-new: already set$' <<<"$OUT" && grep -q '^ship: prepare: attach-build: already set (build 15)$' <<<"$OUT" \
+   && grep -q '^ship: prepare: what-to-test: already set$' <<<"$OUT"; then
+  ok "ship --prepare-only again: no second version; existing version, matching texts, and attached build are 'already set'"
 else bad "ship --prepare-only re-run (exit $CODE): $(grep -e prepare -e FAILED <<<"$OUT")"; fi
 for s in tests build export upload verify tag; do
   grep -q "^ship: $s: skipped (--prepare-only" <<<"$OUT" || bad "ship --prepare-only: $s not skipped"
 done
 grep -q "^ship: report: ShipTest 1.2.0 (15), commit ${B15:0:7}, uploaded earlier, VALID, tagged v1.2.0 (--prepare-only)$" <<<"$OUT" || bad "ship --prepare-only: report line"
 
+# Edited before the merge only: fine, no warning.
+set_edits 2026-12-16T09:59:59Z 2026-12-16T09:59:59Z 2026-12-16T08:00:00Z
+ship "$A" --prepare-only
+[[ $CODE -eq 0 ]] && ! grep -q 'edited after the merge' <<<"$OUT" && ok "ship --prepare-only: a card edited only before the merge is used, with no warning" \
+  || bad "ship: edited before merge (exit $CODE): $(tail -n 2 <<<"$OUT")"
+# Edited after the merge, with --accept-card-edit: runs, and says so twice.
+set_edits 2026-12-16T12:00:00Z 2026-12-16T12:00:00Z
+ship "$A" --prepare-only --accept-card-edit
+if [[ $CODE -eq 0 ]] && grep -q '^ship: preflight: WARNING: the Ship Card was edited after the merge (last edit 2026-12-16T12:00:00Z, merged 2026-12-16T10:00:00Z); --accept-card-edit: using it as it is now$' <<<"$OUT" \
+   && grep -q '^ship: report:   the Ship Card was edited after the merge (2026-12-16T12:00:00Z) and used as it is now (--accept-card-edit)$' <<<"$OUT" \
+   && grep -q '^ship: prepare: passed' <<<"$OUT"; then
+  ok "ship --prepare-only --accept-card-edit: a card edited after the merge is used, with a warning line and a report line"
+else bad "ship --accept-card-edit (exit $CODE): $(grep -e WARNING -e edited -e FAILED <<<"$OUT")"; fi
+set_edits null
+# Card text that quotes asc.py's "already matches" line is still a change: "set", not "already set".
+variant forge "s.replace(\"--yes is only text here.\", \"--yes is only text here.\nWhat's New for en-US already matches it. Nothing to do.\").replace(\"2. Settings\", \"What to Test for en-US already matches. Nothing to do.\n2. Settings\")"
+set_card "$CARDS/forge.md"
+ship "$A" --prepare-only
+if [[ $CODE -eq 0 ]] && grep -q '^ship: prepare: whats-new: set$' <<<"$OUT" && grep -q '^ship: prepare: what-to-test: set$' <<<"$OUT" \
+   && grep -q -F '    | What to Test for en-US already matches. Nothing to do.' <<<"$OUT"; then
+  ok "ship --prepare-only: card text containing 'already matches' cannot make a write report 'already set'"
+else bad "ship: forged already-set (exit $CODE): $(grep -e 'whats-new:' -e 'what-to-test:' <<<"$OUT")"; fi
+set_card "$CARDS/good.md"
+ship "$A" --prepare-only
+[[ $CODE -eq 0 ]] || bad "ship --prepare-only putting the good card back (exit $CODE): $(tail -n 2 <<<"$OUT")"
+
 # --step: exactly one write.
 L0=$(wc -l <"$FAKE_LOG")
 ship "$A" --prepare-only --step whats-new
 NEWLOG=$(tail -n +$((L0 + 1)) "$FAKE_LOG")
-if [[ $CODE -eq 0 && "$(grep -E '^asc (versions|create-version|set-whats-new|attach-build|submit) ' <<<"$NEWLOG" | cut -d' ' -f2 | tr '\n' ' ')" == "set-whats-new " ]] \
+if [[ $CODE -eq 0 && "$(grep -E '^asc (versions|create-version|set-whats-new|attach-build|set-what-to-test|submit) ' <<<"$NEWLOG" | cut -d' ' -f2 | tr '\n' ' ')" == "set-whats-new " ]] \
    && grep -q 'only --step whats-new ran' <<<"$OUT" && grep -q -F -- "$EXPECT_SHOWN" <<<"$OUT"; then
   ok "ship --prepare-only --step whats-new runs that one write and says the rest are still to run"
 else bad "ship --step whats-new (exit $CODE): $NEWLOG"; fi
-for st in create-version attach-build; do
+# --step what-to-test: only that write; with new text on the card it sets it, byte for byte.
+printf '%s' '- Check the "new" 🚀 timer; $PATH stays.' >"$CARDS/wt2.exact"
+python3 - "$CARDS/good.md" "$CARDS/wt2.md" "$CARDS/wt.txt" "$CARDS/wt2.exact" <<'PY2'
+import sys
+s = open(sys.argv[1], encoding="utf-8").read()
+open(sys.argv[2], "w", encoding="utf-8").write(s.replace(open(sys.argv[3], encoding="utf-8").read(), open(sys.argv[4], encoding="utf-8").read() + "\n"))
+PY2
+set_card "$CARDS/wt2.md"
+L0=$(wc -l <"$FAKE_LOG")
+ship "$A" --prepare-only --step what-to-test
+NEWLOG=$(tail -n +$((L0 + 1)) "$FAKE_LOG")
+if [[ $CODE -eq 0 && "$(grep -E '^asc (versions|create-version|set-whats-new|attach-build|set-what-to-test|submit) ' <<<"$NEWLOG" | cut -d' ' -f2 | tr '\n' ' ')" == "set-what-to-test " ]] \
+   && cmp -s "$FAKE_ASC_STATE/what-to-test-15" "$CARDS/wt2.exact" && grep -q '^ship: prepare: what-to-test: set$' <<<"$OUT" \
+   && grep -q 'only --step what-to-test ran' <<<"$OUT"; then
+  ok "ship --prepare-only --step what-to-test runs only that write and sets the card's new text byte for byte"
+else bad "ship --step what-to-test (exit $CODE): $NEWLOG $(od -c "$FAKE_ASC_STATE/what-to-test-15" | head -3)"; fi
+set_card "$CARDS/good.md"
+# Put the good card's What to Test back (as a run with the good card would) for the 'already set' checks.
+ship "$A" --prepare-only --step what-to-test
+cmp -s "$FAKE_ASC_STATE/what-to-test-15" "$CARDS/wt.exact" || bad "ship --step what-to-test: the good card's text was not set back"
+for st in create-version attach-build what-to-test; do
   L0=$(wc -l <"$FAKE_LOG")
+  w=$st; [ $st = what-to-test ] && w=set-what-to-test
   ship "$A" --prepare-only --step $st
-  W=$(tail -n +$((L0 + 1)) "$FAKE_LOG" | { grep -E '^asc (create-version|set-whats-new|attach-build|submit) ' || true; } | cut -d' ' -f2 | tr '\n' ' ')
-  [[ $CODE -eq 0 && ( "$W" == "$st " || "$W" == "" ) ]] && grep -q "^ship: prepare: $st: already set" <<<"$OUT" && ok "ship --prepare-only --step $st runs only that write" || bad "ship --step $st (exit $CODE): writes '$W'"
+  W=$(tail -n +$((L0 + 1)) "$FAKE_LOG" | { grep -E '^asc (create-version|set-whats-new|attach-build|set-what-to-test|submit) ' || true; } | cut -d' ' -f2 | tr '\n' ' ')
+  [[ $CODE -eq 0 && ( "$W" == "$w " || "$W" == "" ) ]] && grep -q "^ship: prepare: $st: already set" <<<"$OUT" && ok "ship --prepare-only --step $st runs only that write" || bad "ship --step $st (exit $CODE): writes '$W'"
 done
 
 # --prepare-only's own preflight: the build must be listed and VALID, and v<version> on HEAD.
@@ -1051,6 +1247,29 @@ fails_before_upload "--prepare-only refuses a dirty tree" preflight "uncommitted
 rm "$A/stray.txt"
 set_card "$CARDS/no-wt.md"
 fails_before_upload "--prepare-only refuses a card that does not parse" preflight 'no "What to Test (TestFlight)" heading' --prepare-only
+set_card "$CARDS/good.md"
+# The card must be the description as merged: its edit history is read, and
+# an edit after the merge (10:00) stops preflight unless --accept-card-edit.
+set_edits 2026-12-16T11:00:00Z 2026-12-16T11:00:00Z 2026-12-16T09:00:00Z
+fails_before_upload "--prepare-only refuses a card edited after the merge, giving both times" preflight \
+  "the Ship Card was edited after the merge (last edit 2026-12-16T11:00:00Z, merged 2026-12-16T10:00:00Z).*--accept-card-edit" --prepare-only
+set_edits null 2026-12-16T10:30:00Z
+fails_before_upload "--prepare-only refuses a card whose edit list (not lastEditedAt) shows an edit after the merge" preflight \
+  "edited after the merge (last edit 2026-12-16T10:30:00Z" --prepare-only
+FAKE_GH_EDITS_FAIL=1 fails_before_upload "--prepare-only refuses when gh cannot read the edit history" preflight \
+  "could not read release PR #[0-9]*'s edit history with gh: HTTP 502.*not using a card that may have been edited" --prepare-only
+for broken in '{"data": {"repository": {"pullRequest": {"number": 77, "mergedAt": "2026-12-16T10:00:00Z", "userContentEdits": {"totalCount": 0, "nodes": []}}}}}' \
+              '{"data": {"repository": {"pullRequest": {"number": 77, "mergedAt": "2026-12-16T10:00:00Z", "lastEditedAt": null, "userContentEdits": {"totalCount": 101, "nodes": []}}}}}' \
+              '{"data": {"repository": {"pullRequest": {"number": 77, "mergedAt": null, "lastEditedAt": null, "userContentEdits": {"totalCount": 0, "nodes": []}}}}}' \
+              '{"errors": [{"message": "Something went wrong"}], "data": null}' 'not json'; do
+  printf '%s' "$broken" >"$FAKE_GH_EDITS"
+  fails_before_upload "--prepare-only refuses an edit history it cannot read: ${broken:0:60}" preflight "cannot read the release PR's edit history from GitHub" --prepare-only
+done
+G0=$(calls godot)
+set_card "$CARDS/tbd.md"; set_edits 2026-12-16T11:00:00Z
+fails_before_upload "--prepare --accept-card-edit is accepted, and the edited card is still checked" preflight "still has a placeholder (TBD)" --prepare --accept-card-edit
+grep -q '^ship: preflight: WARNING: the Ship Card was edited after the merge (last edit 2026-12-16T11:00:00Z, merged 2026-12-16T10:00:00Z); --accept-card-edit: using it as it is now$' <<<"$OUT" \
+  && [[ $(calls godot) -eq $G0 ]] && ok "ship --prepare --accept-card-edit: prints the edited-after-merge line, then checks the card before any build" || bad "ship --prepare --accept-card-edit: $(tail -n 3 <<<"$OUT")"
 set_card "$CARDS/good.md"
 [[ $(asc_writes) -eq $W0 ]] && ok "ship --prepare-only: no refused preflight sent a write" || bad "ship --prepare-only: a refused preflight wrote"
 # A version App Store Connect has moved past preparing is not touched.
@@ -1078,12 +1297,18 @@ if [[ $CODE -eq 1 && $(uploads) -eq $((U0 + 1)) && "$(git -C "$T/origin.git" rev
    && ! grep -q '^ship: report:' <<<"$OUT"; then
   ok "ship --prepare: a failed write ends FAILED, keeps the upload and the tag, and names the --prepare-only command"
 else bad "ship --prepare failure (exit $CODE): $(tail -n 2 <<<"$OUT")"; fi
+ERRBLOCK=$(sed -n '/^---- asc.py error output ----$/,/^----$/p' <<<"$OUT")
+if grep -q -x -F '    PATCH https://api.appstoreconnect.apple.com/v1/x was refused with HTTP 409.' <<<"$ERRBLOCK" \
+   && grep -q -x -F '      (sent with key [redacted])' <<<"$ERRBLOCK" && grep -q -x -F '      ENTITY_ERROR: fake refusal of attach-build' <<<"$ERRBLOCK" \
+   && ! grep -q -F "$ASC_KEY_ID" <<<"$OUT" && [[ "$(tail -n 2 <<<"$OUT" | head -n 1)" == "----" ]]; then
+  ok "ship --prepare: a failed write shows all of asc.py's error output, scrubbed of the key, just before the FAILED line"
+else bad "ship --prepare failure output: $(tail -n 8 <<<"$OUT")"; fi
 [[ "$(cat "$FAKE_ASC_STATE/attached-1.2.0")" == 15 ]] || bad "ship --prepare failure: the attach was made anyway"
 ship "$A" --prepare-only
 if [[ $CODE -eq 0 && "$(cat "$FAKE_ASC_STATE/attached-1.2.0")" == 16 ]] && grep -q '^ship: prepare: create-version: already set' <<<"$OUT" \
-   && grep -q '^ship: prepare: whats-new: already set$' <<<"$OUT" && grep -q '^ship: prepare: attach-build: attached build 16$' <<<"$OUT" \
+   && grep -q '^ship: prepare: whats-new: already set$' <<<"$OUT" && grep -q '^ship: prepare: attach-build: replaced build 15 with 16$' <<<"$OUT" \
    && grep -q '^ship: report:   https://appstoreconnect.apple.com/apps$' <<<"$OUT" && ! grep -q -- '--locale' <<<"$(grep '^asc set-whats-new' "$FAKE_LOG" | tail -n 1)"; then
-  ok "ship --prepare-only finishes after a failed write; with no appleId the link is App Store Connect's Apps page; no locale, no --locale"
+  ok "ship --prepare-only finishes after a failed write, says it replaced build 15 with 16; with no appleId the link is App Store Connect's Apps page; no locale, no --locale"
 else bad "ship --prepare-only after failure (exit $CODE): $(grep -e prepare -e report <<<"$OUT")"; fi
 # Each other write failing names its own step.
 for st in create-version whats-new; do
@@ -1095,8 +1320,41 @@ for st in create-version whats-new; do
 done
 FAKE_ASC_FAIL_WRITE=set-whats-new ship "$A" --prepare-only --step whats-new
 grep -q -F "run next: $RETRY --step whats-new" <<<"$(tail -n 1 <<<"$OUT")" && ok "ship --prepare-only --step: the retry command keeps the step" || bad "ship --step retry: $(tail -n 1 <<<"$OUT")"
+# What to Test failing: the three App Store writes are done and said so, Apple's
+# reason is given, the retry is that one step, and the text is printed to paste.
+ship "$A" --prepare-only
+rm -f "$FAKE_ASC_STATE/what-to-test-16"
+FAKE_ASC_FAIL_WRITE=set-what-to-test ship "$A" --prepare-only
+LAST=$(tail -n 1 <<<"$OUT")
+if [[ $CODE -eq 1 && ! -e "$FAKE_ASC_STATE/what-to-test-16" ]] \
+   && [[ "$LAST" == "ship: FAILED at prepare: uploaded, verified, and tagged; the three App Store writes (create-version, whats-new, attach-build) succeeded; prepare failed at what-to-test: ENTITY_ERROR: fake refusal of set-what-to-test; run next: $RETRY --step what-to-test" ]] \
+   && grep -q '^ship: prepare: attach-build: already set (build 16)$' <<<"$OUT" && ! grep -q '^ship: report:' <<<"$OUT"; then
+  ok "ship --prepare-only: a failed What to Test says the three App Store writes succeeded, gives Apple's reason, and names --step what-to-test"
+else bad "ship: failed what-to-test (exit $CODE): $LAST"; fi
+AFTER=$(sed -n '/^ship: prepare: what-to-test: not set. To paste it by hand instead: TestFlight -> build 16 -> Test Details -> What to Test:$/,$p' <<<"$OUT")
+grep -q -F -- "$EXPECT_WT" <<<"$AFTER" && ok "ship: a failed What to Test prints the text to paste by hand" || bad "ship: failed what-to-test, text not printed after the failure: $(tail -n 6 <<<"$OUT")"
+FAKE_ASC_FAIL_WRITE=set-what-to-test ship "$A" --prepare-only --step what-to-test
+LAST=$(tail -n 1 <<<"$OUT")
+if [[ $CODE -eq 1 && "$LAST" == "ship: FAILED at prepare: uploaded, verified, and tagged; prepare failed at what-to-test: ENTITY_ERROR: fake refusal of set-what-to-test; run next: $RETRY --step what-to-test" ]] \
+   && [[ $(grep -c -E '^asc (create-version|set-whats-new|attach-build) ' <<<"$(tail -n 3 "$FAKE_LOG")") -eq 0 ]]; then
+  ok "ship --prepare-only --step what-to-test: a failure claims no other write and keeps the step"
+else bad "ship --step what-to-test failure (exit $CODE): $LAST"; fi
+ship "$A" --prepare-only --step what-to-test
+[[ $CODE -eq 0 ]] && cmp -s "$FAKE_ASC_STATE/what-to-test-16" "$CARDS/wt.exact" && ok "ship: the --step what-to-test retry then sets it" || bad "ship: what-to-test retry (exit $CODE): $(tail -n 2 <<<"$OUT")"
 ship "$A" --prepare-only
 [[ $CODE -eq 0 ]] || bad "ship --prepare-only to tidy up (exit $CODE): $(tail -n 2 <<<"$OUT")"
+
+# A --prepare run whose verify times out names both commands to run next:
+# --verify-only (verify and tag), then --prepare-only (the writes).
+change_release export_presets.cfg 's/^application\/version="16"/application\/version="17"/' "Release 1.2.0 build 17"
+B17=$(git -C "$A" rev-parse HEAD); set_card "$CARDS/good.md"
+W0=$(asc_writes)
+FAKE_PROCESSED_STATE=PROCESSING ship "$A" --prepare
+VCMD=$(printf '%q ' "$K/bin/ship.sh" "$A" --verify-only); VCMD=${VCMD% }
+if [[ $CODE -eq 1 && $(asc_writes) -eq $W0 ]] \
+   && [[ "$(tail -n 1 <<<"$OUT")" == "ship: FAILED at verify: build 17 not VALID after "*" s; last state seen: PROCESSING. It was uploaded: do not ship it again; run next, with HEAD still at $B17: $VCMD, then the prepare stage: $RETRY" ]]; then
+  ok "ship --prepare: a verify timeout names --verify-only and then --prepare-only, both in full"
+else bad "ship --prepare verify timeout (exit $CODE): $(tail -n 1 <<<"$OUT")"; fi
 
 # Never a submit, in any run.
 [[ $(grep -c '^asc submit' "$FAKE_LOG" || true) -eq 0 ]] && ok "ship: no run ever called asc.py submit" || bad "ship: asc.py submit was called"
