@@ -759,7 +759,7 @@ E0=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
 FAKE_XCB_BREAK=export-key-denied ship "$A" --rehearse
 LASTX=$(grep -- '-exportArchive' "$FAKE_LOG" | tail -n 1)
 if [[ $CODE -eq 0 && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $((E0 + 2)) ]] && ! grep -q -- '-authenticationKeyPath' <<<"$LASTX" \
-   && grep -q '^ship: export: passed' <<<"$OUT"; then
+   && grep -q '^ship: export: passed.*signed in with the Xcode account' <<<"$OUT"; then
   ok "ship: a key that cannot sign falls back to the Xcode account"
 else bad "ship: no fallback when the key cannot sign (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
 
@@ -768,7 +768,7 @@ cp "$ASC_KEY_PATH" "$T/AuthKey_SIGNKEY99.p8"
 printf '{"key_id": "SIGNKEY99", "issuer_id": "%s", "key_path": "%s"}\n' "$ASC_ISSUER_ID" "$T/AuthKey_SIGNKEY99.p8" >"$T/signing.json"
 ASC_SIGNING_CONFIG="$T/signing.json" ship "$A" --rehearse
 LASTX=$(grep -- '-exportArchive' "$FAKE_LOG" | tail -n 1)
-if [[ $CODE -eq 0 ]] && grep -q -- '-authenticationKeyID SIGNKEY99' <<<"$LASTX" && ! grep -q -F -- "-authenticationKeyID $ASC_KEY_ID" <<<"$LASTX"; then
+if [[ $CODE -eq 0 ]] && grep -q 'export: passed.*signed in with the App Store Connect key' <<<"$OUT" && grep -q -- '-authenticationKeyID SIGNKEY99' <<<"$LASTX" && ! grep -q -F -- "-authenticationKeyID $ASC_KEY_ID" <<<"$LASTX"; then
   ok "ship: the export uses the separate signing key when one is configured"
 else bad "ship: export ignored the signing key (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
 grep -q -F "SIGNKEY99" "$ALL_OUT" && bad "ship: the signing key id was printed" || ok "ship: the signing key id is not printed"

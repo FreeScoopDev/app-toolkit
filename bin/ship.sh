@@ -327,6 +327,10 @@ PLIST
   # values ever reaching this script or the log.
   logged export "${SHIPPY[@]}" export "$ARCHIVE" "$OPTIONS" "$WORK/export" \
     || die "xcodebuild -exportArchive failed"
+  # Which sign-in signed the export, for the pass line.
+  if grep -q 'trying the Xcode account\|using the Xcode account' "$WORK/export.log" 2>/dev/null; then
+    SIGNED_BY="signed in with the Xcode account"
+  else SIGNED_BY="signed in with the App Store Connect key"; fi
   IPAS=()
   for f in "$WORK"/export/*.ipa; do [ -f "$f" ] && IPAS+=("$f"); done
   [ ${#IPAS[@]} -eq 1 ] || die "expected one .ipa from the export, found ${#IPAS[@]}"
@@ -340,7 +344,7 @@ PLIST
     SIZE=$(wc -c <"${IPAS[0]}" | tr -d ' ') || die "could not read the size of ${IPAS[0]}"
     rm -rf -- "$SRC" "$WORK/xcode" "$WORK/DerivedData" "$WORK/export" "${ARCHIVE:?}" \
       || die "could not delete the rehearsal's archive, .ipa, and build copy"
-    passed "rehearsal: the .ipa was checked, then deleted"
+    passed "rehearsal: the .ipa was checked, then deleted; $SIGNED_BY"
     skipped upload "--rehearse"
     skipped verify "--rehearse"
     skipped tag "--rehearse"
@@ -364,7 +368,7 @@ PLIST
     "version=$SRC_VERSION" "build=$SRC_BUILD" "ipa=$IPA_NAME" >/dev/null
   # The archive, DerivedData and the exported project are not needed past here.
   rm -rf -- "$SRC" "$WORK/xcode" "$WORK/DerivedData" "$WORK/export" "${ARCHIVE:?}" || die "could not delete the archive and build copy"
-  passed "$IPA_DIR/$IPA_NAME"
+  passed "$IPA_DIR/$IPA_NAME; $SIGNED_BY"
 fi
 
 if [ "$MODE" != verify-only ]; then
