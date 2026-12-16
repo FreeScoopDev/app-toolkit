@@ -526,13 +526,19 @@ def credentials():
         raise Fail(str(e), 1)
 
 
+def signing_config_path():
+    """The signing key's config file, or None when there is none."""
+    path = os.path.expanduser(os.environ.get("ASC_SIGNING_CONFIG") or "~/.config/asc/signing.json")
+    return path if os.path.exists(path) else None
+
+
 def signing_credentials():
     """The key the export signs in with. Cloud-managed distribution signing
     needs an Admin key, so a second key may be kept for it alone in
     ASC_SIGNING_CONFIG (default ~/.config/asc/signing.json, same shape as
     config.json). Without that file the everyday key is used."""
-    path = os.path.expanduser(os.environ.get("ASC_SIGNING_CONFIG") or "~/.config/asc/signing.json")
-    if not os.path.isfile(path):
+    path = signing_config_path()
+    if path is None:
         return credentials()
     spec = importlib.util.spec_from_file_location("asc", TOOLKIT / "bin" / "asc.py")
     asc = importlib.util.module_from_spec(spec)
@@ -592,7 +598,12 @@ def cmd_export(archive, options, out):
     secrets = []
     try:
         creds = signing_credentials()
-    except Fail:
+    except Fail as e:
+        # Only "no key configured at all" falls back to the Xcode account. A
+        # key that is configured but cannot be loaded (a broken signing.json,
+        # a missing key file) stops the export with that reason.
+        if signing_config_path() is not None or not str(e).startswith("No credentials"):
+            raise Fail(f"the export's App Store Connect key could not be loaded: {e}", 1)
         creds = None
         print("    export: no App Store Connect key configured; using the Xcode account")
     base = list(argv)
@@ -602,25 +613,34 @@ def cmd_export(archive, options, out):
                        "-authenticationKeyID", creds["key_id"],
                        "-authenticationKeyIssuerID", creds["issuer_id"]]
         print("    export: signing in with the App Store Connect key")
-    code = _run_export(argv, secrets)
+    code, key_error = _run_export(argv, secrets)
     if code != 0 and creds:
         # A key without cloud-signing access (anything below Admin) is refused
         # here; the Xcode account may still be able to sign.
         print("    export: the key could not sign; trying the Xcode account")
         shutil.rmtree(out, ignore_errors=True)
-        code = _run_export(base, secrets)
+        code, _ = _run_export(base, secrets)
+        if code != 0 and key_error:
+            # Last, so it is in the lines ship.sh shows on failure.
+            print("    export: both sign-ins failed; the key attempt said: " + key_error)
     return code
 
 
 def _run_export(argv, secrets):
+    """Runs xcodebuild, prints its scrubbed output, and returns (exit code,
+    its last "error:" line, scrubbed, or "")."""
     try:
         r = subprocess.run(argv, capture_output=True, text=True)
     except OSError as e:
         raise Fail(scrub(f"could not run xcodebuild: {e}", secrets), 1)
+    last_error = last_line = ""
     for line in scrub((r.stdout or "") + (r.stderr or ""), secrets).splitlines():
         if line.strip():
             print("    " + line)
-    return 0 if r.returncode == 0 else 1
+            last_line = line.strip()
+            if "error:" in line:
+                last_error = line.strip()
+    return (0 if r.returncode == 0 else 1), (last_error or last_line)
 
 
 def main(argv):

@@ -129,6 +129,8 @@ if a and a[0] == "archive":
                "name": os.path.basename(opt("-scheme"))},
               open(os.path.join(opt("-archivePath"), "fake.json"), "w"))
 elif "-exportArchive" in a:
+    # The real xcodebuild prints its whole command line, key arguments included.
+    print("Command line invocation:\n    /usr/bin/xcodebuild " + " ".join(a))
     if brk == "export-fail":
         sys.exit("** EXPORT FAILED **")
     if brk == "export-key-denied" and "-authenticationKeyPath" in a:
@@ -515,7 +517,8 @@ done
 [[ -z "$(git -C "$A" ls-remote --tags origin)" && -z "$(git -C "$A" tag)" ]] && ok "ship --rehearse tags nothing" || bad "ship --rehearse tagged: $(git -C "$A" ls-remote --tags origin)"
 # It needs no credentials.
 ASC_KEY_ID="" ASC_ISSUER_ID="" ASC_KEY_PATH="" ship "$A" --rehearse
-[[ $CODE -eq 0 ]] && ok "ship --rehearse needs no App Store Connect credentials" || bad "ship --rehearse without credentials (exit $CODE): $(tail -n 3 <<<"$OUT")"
+[[ $CODE -eq 0 ]] && grep -q '^ship: export: passed.*signed in with the Xcode account' <<<"$OUT" \
+  && ok "ship --rehearse needs no App Store Connect credentials" || bad "ship --rehearse without credentials (exit $CODE): $(tail -n 3 <<<"$OUT")"
 # Every other check still runs.
 echo stray >"$A/stray.txt"
 fails_before_upload "--rehearse still stops on a dirty tree" preflight "uncommitted or untracked" --rehearse
@@ -771,6 +774,19 @@ LASTX=$(grep -- '-exportArchive' "$FAKE_LOG" | tail -n 1)
 if [[ $CODE -eq 0 ]] && grep -q 'export: passed.*signed in with the App Store Connect key' <<<"$OUT" && grep -q -- '-authenticationKeyID SIGNKEY99' <<<"$LASTX" && ! grep -q -F -- "-authenticationKeyID $ASC_KEY_ID" <<<"$LASTX"; then
   ok "ship: the export uses the separate signing key when one is configured"
 else bad "ship: export ignored the signing key (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
+# Both sign-ins failing shows xcodebuild's output (its command line included): scrubbed, and with the key attempt's error last.
+ASC_SIGNING_CONFIG="$T/signing.json" FAKE_XCB_BREAK=export-fail ship "$A" --rehearse
+if [[ $CODE -ne 0 ]] && grep -q 'Command line invocation' <<<"$OUT" && grep -q -F -- '-authenticationKeyID [redacted]' <<<"$OUT" \
+   && grep -q 'both sign-ins failed; the key attempt said: .*EXPORT FAILED' <<<"$OUT" && ! grep -q -F -e "SIGNKEY99" -e "$T/signing.json" <<<"$OUT"; then
+  ok "ship: a failed export shows xcodebuild's command line with the key's values scrubbed, and the key attempt's error"
+else bad "ship: failed-export output (exit $CODE): $(tail -n 6 <<<"$OUT")"; fi
+# A signing key that is configured but cannot be loaded stops the export; it is not a silent fall back.
+echo '{broken' >"$T/signing-broken.json"
+E0=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
+ASC_SIGNING_CONFIG="$T/signing-broken.json" ship "$A" --rehearse
+if [[ $CODE -ne 0 && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $E0 ]] && grep -q "App Store Connect key could not be loaded" <<<"$OUT"; then
+  ok "ship: a broken signing.json stops the export with that reason"
+else bad "ship: broken signing.json (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
 grep -q -F "SIGNKEY99" "$ALL_OUT" && bad "ship: the signing key id was printed" || ok "ship: the signing key id is not printed"
 
 # --- credentials never appear in any output -------------------------------------------------------------------------------------
