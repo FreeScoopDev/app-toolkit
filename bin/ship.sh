@@ -12,6 +12,11 @@
 #                                           verify timeout, or an upload error
 #                                           that still landed): verify, tag,
 #                                           report; never builds or uploads
+#   ship.sh <repo> --rehearse               a dry run on any clean commit (a
+#                                           release PR branch, today's main):
+#                                           every check, tests, build, export;
+#                                           no App Store Connect call, keeps
+#                                           no .ipa, never uploads or tags
 #
 # Stages, in order: preflight, tests, build, export, upload, verify, tag,
 # report. Each prints one line when it starts and one when it passes; the
@@ -43,7 +48,7 @@ SHIP_HOME=${SHIP_HOME:-"$HOME/Library/Caches/app-toolkit/ship"}
 LOCK_DIR=${SHIP_LOCK_DIR:-"$HOME/Library/Caches/app-toolkit"}
 VERIFY_INTERVAL=${SHIP_VERIFY_INTERVAL:-60}
 
-usage() { echo "usage: ship.sh <repo> [--no-upload | --upload-only <kept folder> | --verify-only]" >&2; exit 2; }
+usage() { echo "usage: ship.sh <repo> [--no-upload | --upload-only <kept folder> | --verify-only | --rehearse]" >&2; exit 2; }
 
 # --- output ------------------------------------------------------------------
 STAGE=""
@@ -52,6 +57,7 @@ passed() { echo "ship: $STAGE: passed${1:+ ($1)}"; }
 skipped() { STAGE=$1; echo "ship: $STAGE: skipped ($2)"; }
 die() { echo "ship: FAILED at ${STAGE:-setup}: $*" >&2; exit 1; }
 usage_die() { echo "ship: $*" >&2; exit 2; }
+size_mb() { awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1000000 }'; }
 # logged <name> <cmd...>: output to <name>.log in the scratch folder; on
 # failure its last lines go to stderr, ahead of the one-line reason.
 logged() {
@@ -113,6 +119,9 @@ while [ $# -gt 0 ]; do
     --no-upload) [ "$MODE" = full ] || usage; MODE=no-upload; shift ;;
     --upload-only) [ "$MODE" = full ] && [ $# -ge 2 ] || usage; MODE=upload-only; KEPT=$2; shift 2 ;;
     --verify-only) [ "$MODE" = full ] || usage; MODE=verify-only; shift ;;
+    # A rehearsal is never combined with another mode: nothing it does may
+    # lead to an upload.
+    --rehearse) [ "$MODE" = full ] || usage; MODE=rehearse; shift ;;
     *) usage ;;
   esac
 done
@@ -188,14 +197,21 @@ SHA=$(g rev-parse HEAD) || die "could not read HEAD in $REPO"
 # The command that finishes a run whose build reached App Store Connect, and
 # the commit it must be run at (the upload marker holds it).
 VERIFY_HINT="run next, with HEAD still at $SHA: $VERIFY_CMD"
-g fetch -q origin main 2>/dev/null || die "could not fetch origin/main"
-g merge-base --is-ancestor "$SHA" origin/main || die "HEAD ${SHA:0:7} is not on origin/main"
-RC_OUT=$("$TOOLKIT/bin/release-build-check.sh" "$REPO" "$SHA" 2>&1) \
-  || die "HEAD ${SHA:0:7} is not the release PR's merge commit: $(head -n 1 <<<"$RC_OUT")"
+if [ "$MODE" = rehearse ]; then
+  # The only checks a rehearsal skips: they tie a real ship to the release
+  # merge commit and to App Store Connect, and a release PR branch (or
+  # today's main) is neither. Everything else below runs as in a real ship.
+  echo "ship: preflight: rehearsal: not checked: HEAD on origin/main, HEAD the release PR's merge commit, changelog.d folded, build above App Store Connect's highest (App Store Connect is not asked)"
+else
+  g fetch -q origin main 2>/dev/null || die "could not fetch origin/main"
+  g merge-base --is-ancestor "$SHA" origin/main || die "HEAD ${SHA:0:7} is not on origin/main"
+  RC_OUT=$("$TOOLKIT/bin/release-build-check.sh" "$REPO" "$SHA" 2>&1) \
+    || die "HEAD ${SHA:0:7} is not the release PR's merge commit: $(head -n 1 <<<"$RC_OUT")"
+fi
 SRC_VARS=$(backend_source "$REPO"); eval "$SRC_VARS"
 [ "$SRC_VERSION" ] && [ "$SRC_BUILD" ] || die "version or build missing"
 backend_preflight
-if [ -d "$REPO/changelog.d" ]; then
+if [ "$MODE" != rehearse ] && [ -d "$REPO/changelog.d" ]; then
   LEFT=$(cd "$REPO/changelog.d" && find . -type f ! -name README.md ! -name .gitkeep | sed 's#^\./##' | sort | tr '\n' ' ') \
     || die "could not list changelog.d"
   [ -z "$LEFT" ] || die "changelog.d still has entries not moved into CHANGELOG.md: $LEFT"
@@ -218,12 +234,15 @@ if [ "$MODE" = verify-only ]; then
   [ "$MARKER_COMMIT" = "$SHA" ] \
     || die "the last upload started was of commit ${MARKER_COMMIT:0:7}, but HEAD is ${SHA:0:7}; --verify-only only finishes that commit"
 fi
-if [ "$MODE" != no-upload ]; then
+if [ "$MODE" != no-upload ] && [ "$MODE" != rehearse ]; then
   shippy_out creds-check >/dev/null
 fi
-ASC_OUT=$(python3 "$ASC" builds "$SHIP_BUNDLE_ID" --limit 200 2>"$WORK/asc.err") \
-  || die "could not list App Store Connect builds: $(tail -n 1 "$WORK/asc.err")"
-HIGHEST=$(shippy_out asc-highest <<<"$ASC_OUT")
+HIGHEST=""
+if [ "$MODE" != rehearse ]; then
+  ASC_OUT=$(python3 "$ASC" builds "$SHIP_BUNDLE_ID" --limit 200 2>"$WORK/asc.err") \
+    || die "could not list App Store Connect builds: $(tail -n 1 "$WORK/asc.err")"
+  HIGHEST=$(shippy_out asc-highest <<<"$ASC_OUT")
+fi
 # A kept --no-upload build at or below App Store Connect's highest can never
 # be uploaded: delete it. (The one an --upload-only run names is left for the
 # check below to refuse.)
@@ -239,11 +258,15 @@ fi
 if [ "$MODE" = verify-only ]; then
   # The build went up in an earlier run: it must be there, not above it.
   shippy_out asc-listed "$SRC_BUILD" <<<"$ASC_OUT" >/dev/null
-elif [ -n "$HIGHEST" ]; then
+elif [ "$MODE" != rehearse ] && [ -n "$HIGHEST" ]; then
   "${SHIPPY[@]}" build-gt "$SRC_BUILD" "$HIGHEST" \
     || die "build $SRC_BUILD is not higher than $HIGHEST, the highest App Store Connect holds; bump it in the release PR"
 fi
-passed "$SRC_VERSION ($SRC_BUILD) at ${SHA:0:7}, App Store Connect's highest build ${HIGHEST:-none}"
+if [ "$MODE" = rehearse ]; then
+  passed "$SRC_VERSION ($SRC_BUILD) at ${SHA:0:7}, rehearsal: App Store Connect not asked"
+else
+  passed "$SRC_VERSION ($SRC_BUILD) at ${SHA:0:7}, App Store Connect's highest build ${HIGHEST:-none}"
+fi
 
 # --- tests, build, export -------------------------------------------------------------
 if [ "$MODE" = upload-only ]; then
@@ -308,6 +331,20 @@ PLIST
   [ "$IPA_BUNDLE_ID" = "$SHIP_BUNDLE_ID" ] || die "the .ipa's bundle id is $IPA_BUNDLE_ID, not $SHIP_BUNDLE_ID"
   [ "$IPA_VERSION" = "$SRC_VERSION" ] && [ "$IPA_BUILD" = "$SRC_BUILD" ] \
     || die "the .ipa is $IPA_VERSION ($IPA_BUILD), the source says $SRC_VERSION ($SRC_BUILD)"
+  if [ "$MODE" = rehearse ]; then
+    # A rehearsal keeps nothing: no .ipa, no ship.json, no upload marker, so
+    # no --upload-only run can ever send what it built.
+    SIZE=$(wc -c <"${IPAS[0]}" | tr -d ' ') || die "could not read the size of ${IPAS[0]}"
+    rm -rf -- "$SRC" "$WORK/xcode" "$WORK/DerivedData" "$WORK/export" "${ARCHIVE:?}" \
+      || die "could not delete the rehearsal's archive, .ipa, and build copy"
+    passed "rehearsal: the .ipa was checked, then deleted"
+    skipped upload "--rehearse"
+    skipped verify "--rehearse"
+    skipped tag "--rehearse"
+    echo "ship: report: REHEARSAL: $SHIP_APP $SRC_VERSION ($SRC_BUILD), commit ${SHA:0:7}, .ipa $(size_mb "$SIZE"); nothing was uploaded, tagged, or kept"
+    DONE=yes
+    exit 0
+  fi
   IPA_NAME="$SHIP_APP.ipa"
   if [ "$MODE" = no-upload ]; then
     IPA_DIR="$SHIP_HOME/$SHIP_APP-$SRC_VERSION-$SRC_BUILD"
@@ -327,7 +364,6 @@ PLIST
   passed "$IPA_DIR/$IPA_NAME"
 fi
 
-size_mb() { awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1000000 }'; }
 if [ "$MODE" != verify-only ]; then
   SIZE=$(wc -c <"$IPA_DIR/$IPA_NAME" | tr -d ' ') || die "could not read the size of $IPA_DIR/$IPA_NAME"
 fi
