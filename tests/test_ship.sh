@@ -129,8 +129,12 @@ if a and a[0] == "archive":
                "name": os.path.basename(opt("-scheme"))},
               open(os.path.join(opt("-archivePath"), "fake.json"), "w"))
 elif "-exportArchive" in a:
+    # The real xcodebuild prints its whole command line, key arguments included.
+    print("Command line invocation:\n    /usr/bin/xcodebuild " + " ".join(a))
     if brk == "export-fail":
         sys.exit("** EXPORT FAILED **")
+    if brk == "export-key-denied" and "-authenticationKeyPath" in a:
+        sys.exit("error: exportArchive Cloud signing permission error")
     if brk == "export-none":
         os.makedirs(opt("-exportPath")); sys.exit(0)
     info = json.load(open(os.path.join(opt("-archivePath"), "fake.json")))
@@ -359,6 +363,19 @@ python3 "$K/lib/ship.py" godot-patch "$P" iOS --plugin res://a.cfg --plugin res:
 code=0; python3 "$K/lib/ship.py" godot-patch "$P" Android --option a=b 2>/dev/null || code=$?
 [[ $code -eq 1 ]] && ok "godot-patch refuses a preset that is not there" || bad "godot-patch with a missing preset exit $code"
 
+# The privacy check on a real Godot 4.7 export's manifest (tests/fixtures,
+# moved here from Via Belli with its check_privacy.sh), and on copies each
+# missing one required reason.
+FIX="$K/tests/fixtures/godot-4.7-PrivacyInfo.xcprivacy"
+python3 "$K/lib/ship.py" privacy "$FIX" ShipTest && ok "privacy: a real Godot 4.7 export's manifest passes" || bad "privacy: the real manifest fails"
+for c in C617.1 35F9.1 E174.1; do
+  grep -q "<string>$c</string>" "$FIX" || bad "privacy fixture: no $c"
+  sed "s#<string>$c</string>##" "$FIX" >"$T/priv.xml"
+  code=0; out=$(python3 "$K/lib/ship.py" privacy "$T/priv.xml" ShipTest 2>&1) || code=$?
+  [[ $code -eq 1 ]] && grep -q "($c)" <<<"$out" && ok "privacy: the real manifest without $c fails, naming it" || bad "privacy without $c (exit $code): $out"
+done
+rm -f "$T/priv.xml"
+
 # --- preflight: each check fails the run before the upload ----------------------------------------
 echo stray >"$A/stray.txt"
 fails_before_upload "a dirty tree stops the run" preflight "uncommitted or untracked"
@@ -458,6 +475,7 @@ else bad "ship: empty config arrays (exit $CODE, $SHIP_BASH): $(tail -n 5 <<<"$O
 rm -rf "$T/shiphome"/ShipTest-*
 cp "$T/app.json.full" "$A/.claude/app.json"; cp "$T/presets.full" "$A/export_presets.cfg"
 echo '{"enabled": false}' >"$A/data/shop.json"; release "shop off"
+REL_SHOP_OFF=$(git -C "$A" rev-parse HEAD)
 [[ -z "$(git -C "$A" status --porcelain)" ]] && grep -q 'res://addons/gut/plugin.cfg")$' "$A/project.godot" \
   && ! grep -q IOSInAppPurchase "$A/export_presets.cfg" && ok "ship: the repo itself is never edited (plugins are enabled in the scratch copy)" \
   || bad "ship: the repo was edited: $(git -C "$A" status --porcelain)"
@@ -467,6 +485,73 @@ FAKE_XCB_BREAK=export-fail fails_before_upload "a failed -exportArchive stops th
 FAKE_XCB_BREAK=export-none fails_before_upload "an export with no .ipa stops the run" export "expected one .ipa from the export, found 0"
 FAKE_XCB_BREAK=ipa-bundle fails_before_upload "an .ipa with another bundle id stops the run" export "bundle id is com.example.other"
 FAKE_XCB_BREAK=ipa-build fails_before_upload "an .ipa with another build stops the run" export "the .ipa is 1.2.0 (1)"
+
+# --- --rehearse: a dry run on any clean commit, never an upload -------------------------------------------------------------
+# A commit that is not pushed, not a release merge commit, holds a changelog.d
+# entry, and whose build (7) is not above App Store Connect's highest (7):
+# each would stop a real ship, and none may stop a rehearsal.
+rm -rf "$T/shiphome"/ShipTest-*
+[[ -z "$(ls -A "$T/shiphome" 2>/dev/null)" ]] || bad "test setup: shiphome not empty before --rehearse: $(ls -A "$T/shiphome")"
+mkdir -p "$A/changelog.d"; echo "- mid-fold" >"$A/changelog.d/feat-y.md"
+echo "branch work" >"$A/branch.txt"; git -C "$A" add -A; git -C "$A" commit -qm "release PR branch, not merged"
+RH=$(git -C "$A" rev-parse HEAD)
+echo "7 VALID" >"$FAKE_ASC_BUILDS"
+R_ASC=$(calls asc); R_UP=$(uploads); R_G=$(calls godot); R_XA=$(calls "xcodebuild archive"); R_XE=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true); R_T=$(calls tests)
+ship "$A" --rehearse
+if [[ $CODE -eq 0 ]] && grep -q "^ship: report: REHEARSAL: ShipTest 1.2.0 (7), commit ${RH:0:7}, .ipa [0-9.]* MB; nothing was uploaded, tagged, or kept$" <<<"$OUT"; then
+  ok "ship --rehearse passes off origin/main, at a non-release commit, with changelog.d entries and a build not above App Store Connect's"
+else bad "ship --rehearse (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
+[[ $(calls tests) -eq $((R_T + 1)) && $(calls godot) -gt $R_G && $(calls "xcodebuild archive") -eq $((R_XA + 1)) \
+   && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $((R_XE + 1)) ]] && ok "ship --rehearse runs the tests, the build, and the export" \
+  || bad "ship --rehearse skipped a stage (tests $R_T -> $(calls tests), archive $R_XA -> $(calls "xcodebuild archive"))"
+for s in preflight tests build export; do
+  grep -q "^ship: $s: passed" <<<"$OUT" || bad "ship --rehearse: no pass line for $s"
+done
+for s in upload verify tag; do
+  grep -q "^ship: $s: skipped (--rehearse)" <<<"$OUT" || bad "ship --rehearse: $s not skipped"
+done
+[[ $(calls asc) -eq $R_ASC ]] && ok "ship --rehearse never calls App Store Connect" || bad "ship --rehearse called asc.py ($R_ASC -> $(calls asc))"
+[[ $(uploads) -eq $R_UP ]] && ok "ship --rehearse never calls the upload tool" || bad "ship --rehearse uploaded ($R_UP -> $(uploads))"
+[[ -z "$(ls -A "$T/shiphome")" && ! -e "$T/lock/ship.lock" ]] && ok "ship --rehearse leaves nothing in SHIP_HOME (no .ipa, ship.json, or upload marker) and no lock" \
+  || bad "ship --rehearse left: $(cd "$T/shiphome" && find . | head)"
+[[ -z "$(git -C "$A" ls-remote --tags origin)" && -z "$(git -C "$A" tag)" ]] && ok "ship --rehearse tags nothing" || bad "ship --rehearse tagged: $(git -C "$A" ls-remote --tags origin)"
+# It needs no credentials.
+ASC_KEY_ID="" ASC_ISSUER_ID="" ASC_KEY_PATH="" ship "$A" --rehearse
+[[ $CODE -eq 0 ]] && grep -q '^ship: export: passed.*signed in with the Xcode account' <<<"$OUT" \
+  && ok "ship --rehearse needs no App Store Connect credentials" || bad "ship --rehearse without credentials (exit $CODE): $(tail -n 3 <<<"$OUT")"
+# Every other check still runs.
+echo stray >"$A/stray.txt"
+fails_before_upload "--rehearse still stops on a dirty tree" preflight "uncommitted or untracked" --rehearse
+rm "$A/stray.txt"
+# rcommit <file> <sed expr>: edit and commit locally (a rehearsal needs no release).
+rcommit() { sed -i.bak "$2" "$A/$1" && rm -f "$A/$1.bak"; git -C "$A" add -A; git -C "$A" commit -qm "rehearse: $2"; }
+rcommit export_presets.cfg 's/com.example.shiptest/com.example.wrong/'
+fails_before_upload "--rehearse still stops on a preset bundle id that differs from app.json" preflight "bundle id" --rehearse
+git -C "$A" reset -q --hard "$RH"
+rcommit export_presets.cfg 's/min_ios_version="15.0"/min_ios_version="14.0"/'
+fails_before_upload "--rehearse still stops on a minimum iOS below 15.0" preflight "below 15.0" --rehearse
+git -C "$A" reset -q --hard "$RH"
+rcommit project.godot 's/^config\/version=.*/config\/version=""/'
+fails_before_upload "--rehearse still stops on a missing version" preflight "version missing" --rehearse
+git -C "$A" reset -q --hard "$RH"
+FAKE_TEST_EXIT=1 fails_before_upload "--rehearse still stops on failing tests" tests "the tests failed" --rehearse
+FAKE_GODOT_BREAK=pack-test fails_before_upload "--rehearse still runs the build checks" build "tests/unit/canvas.gd" --rehearse
+FAKE_XCB_BREAK=ipa-build fails_before_upload "--rehearse still checks the exported .ipa" export "the .ipa is 1.2.0 (1)" --rehearse
+[[ $(calls asc) -eq $R_ASC && $(uploads) -eq $R_UP && -z "$(ls -A "$T/shiphome")" ]] && ok "ship --rehearse: no failed rehearsal called App Store Connect, uploaded, or kept anything" \
+  || bad "ship --rehearse failures: asc $R_ASC -> $(calls asc), uploads $R_UP -> $(uploads), left $(ls -A "$T/shiphome")"
+# It cannot be combined with any other mode.
+mkdir -p "$T/somefolder"
+R_T=$(calls tests); R_G=$(calls godot)
+for c in "--rehearse --no-upload" "--no-upload --rehearse" "--rehearse --verify-only" "--verify-only --rehearse" \
+         "--rehearse --upload-only $T/somefolder" "--upload-only $T/somefolder --rehearse" "--rehearse --rehearse"; do
+  code=0; out=$(env SHIP_HOME="$T/shiphome" SHIP_LOCK_DIR="$T/lock" "$SHIP_BASH" "$K/bin/ship.sh" "$A" $c 2>&1) || code=$?
+  [[ $code -eq 2 ]] && grep -q usage <<<"$out" || bad "ship: $c is not refused (exit $code): $out"
+done
+[[ $(calls asc) -eq $R_ASC && $(uploads) -eq $R_UP && $(calls tests) -eq $R_T && $(calls godot) -eq $R_G ]] && ok "ship: --rehearse with any other mode is a usage error, before anything runs" \
+  || bad "ship: a refused --rehearse combination ran something (tests $R_T -> $(calls tests))"
+rmdir "$T/somefolder"
+git -C "$A" reset -q --hard "$REL_SHOP_OFF"
+echo "6 VALID" >"$FAKE_ASC_BUILDS"
 
 # --- a run that stops early with exit 0 is a failure ---------------------------------------------------------------
 # A copy of the toolkit whose backend exits 0 in the middle of the build, as
@@ -664,6 +749,45 @@ if [[ $CODE -eq 0 ]] && grep -q 'taking over a lock left by a ship that is gone'
   ok "ship: takes over a dead ship's lock and deletes its scratch folder"
 else bad "ship: dead lock (exit $CODE): $(tail -n 3 <<<"$OUT")"; fi
 rm -rf "$T/shiphome"/ShipTest-*
+
+# --- export signs in with the key, and falls back to the Xcode account ----------------------------------------------------------
+git -C "$A" status --porcelain | grep -q . && { git -C "$A" add -A; git -C "$A" commit -qm "tidy before export tests"; }
+E0=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
+ship "$A" --rehearse
+LASTX=$(grep -- '-exportArchive' "$FAKE_LOG" | tail -n 1)
+if [[ $CODE -eq 0 && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $((E0 + 1)) ]] && grep -q -- '-authenticationKeyPath' <<<"$LASTX"; then
+  ok "ship: the export signs in with the App Store Connect key"
+else bad "ship: export did not use the key (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
+E0=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
+FAKE_XCB_BREAK=export-key-denied ship "$A" --rehearse
+LASTX=$(grep -- '-exportArchive' "$FAKE_LOG" | tail -n 1)
+if [[ $CODE -eq 0 && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $((E0 + 2)) ]] && ! grep -q -- '-authenticationKeyPath' <<<"$LASTX" \
+   && grep -q '^ship: export: passed.*signed in with the Xcode account' <<<"$OUT"; then
+  ok "ship: a key that cannot sign falls back to the Xcode account"
+else bad "ship: no fallback when the key cannot sign (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
+
+# A separate signing key (ASC_SIGNING_CONFIG) is the one the export uses.
+cp "$ASC_KEY_PATH" "$T/AuthKey_SIGNKEY99.p8"
+printf '{"key_id": "SIGNKEY99", "issuer_id": "%s", "key_path": "%s"}\n' "$ASC_ISSUER_ID" "$T/AuthKey_SIGNKEY99.p8" >"$T/signing.json"
+ASC_SIGNING_CONFIG="$T/signing.json" ship "$A" --rehearse
+LASTX=$(grep -- '-exportArchive' "$FAKE_LOG" | tail -n 1)
+if [[ $CODE -eq 0 ]] && grep -q 'export: passed.*signed in with the App Store Connect key' <<<"$OUT" && grep -q -- '-authenticationKeyID SIGNKEY99' <<<"$LASTX" && ! grep -q -F -- "-authenticationKeyID $ASC_KEY_ID" <<<"$LASTX"; then
+  ok "ship: the export uses the separate signing key when one is configured"
+else bad "ship: export ignored the signing key (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
+# Both sign-ins failing shows xcodebuild's output (its command line included): scrubbed, and with the key attempt's error last.
+ASC_SIGNING_CONFIG="$T/signing.json" FAKE_XCB_BREAK=export-fail ship "$A" --rehearse
+if [[ $CODE -ne 0 ]] && grep -q 'Command line invocation' <<<"$OUT" && grep -q -F -- '-authenticationKeyID [redacted]' <<<"$OUT" \
+   && grep -q 'both sign-ins failed; the key attempt said: .*EXPORT FAILED' <<<"$OUT" && ! grep -q -F -e "SIGNKEY99" -e "$T/signing.json" <<<"$OUT"; then
+  ok "ship: a failed export shows xcodebuild's command line with the key's values scrubbed, and the key attempt's error"
+else bad "ship: failed-export output (exit $CODE): $(tail -n 6 <<<"$OUT")"; fi
+# A signing key that is configured but cannot be loaded stops the export; it is not a silent fall back.
+echo '{broken' >"$T/signing-broken.json"
+E0=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
+ASC_SIGNING_CONFIG="$T/signing-broken.json" ship "$A" --rehearse
+if [[ $CODE -ne 0 && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $E0 ]] && grep -q "App Store Connect key could not be loaded" <<<"$OUT"; then
+  ok "ship: a broken signing.json stops the export with that reason"
+else bad "ship: broken signing.json (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
+grep -q -F "SIGNKEY99" "$ALL_OUT" && bad "ship: the signing key id was printed" || ok "ship: the signing key id is not printed"
 
 # --- credentials never appear in any output -------------------------------------------------------------------------------------
 LEAKS=""
