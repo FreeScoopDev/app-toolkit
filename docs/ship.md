@@ -4,9 +4,12 @@ Takes the release PR's merge commit to a processed TestFlight build and a
 `v<version>` tag, in one run, with no step by hand. Claude runs it after Joe
 says "ship it". It never submits for review: that stays Joe's click.
 
-**Status: slice 1, Godot backend only.** The Swift backend (PlowR, Wockett)
-is slice 3; until then those apps ship through Release Flow as PROCESS.md
-says. No live run yet: the first real run is a `--rehearse` of a game on its `main`.
+**Status: slice 1, Godot backend only, and slice 2's prepare stage.** The
+Swift backend (PlowR, Wockett) is slice 3; until then those apps ship through
+Release Flow as PROCESS.md says. No live run of the prepare stage yet: none of
+its `asc.py` writes has run live (`docs/asc.md`), so each one's first live run
+is a `--prepare-only --step <write>` on a real release, one at a time, with
+its output read before the next.
 
 ## How to run
 
@@ -19,6 +22,9 @@ Joe's own folder: the run fetches and pushes a tag):
 ~/.claude/toolkit/bin/ship.sh <repo> --upload-only <folder>  # upload what --no-upload kept
 ~/.claude/toolkit/bin/ship.sh <repo> --verify-only           # finish a build already uploaded
 ~/.claude/toolkit/bin/ship.sh <repo> --rehearse              # dry run on any clean commit; keeps nothing
+~/.claude/toolkit/bin/ship.sh <repo> --prepare               # full ship, then fill in App Store Connect
+~/.claude/toolkit/bin/ship.sh <repo> --prepare-only          # fill in App Store Connect for a build already shipped
+~/.claude/toolkit/bin/ship.sh <repo> --prepare-only --step create-version   # one write only
 ```
 
 `--rehearse` is the dry run before a release PR merges (the games' old
@@ -36,6 +42,107 @@ it keeps no `.ipa` and writes no `ship.json` and no upload marker, so no
 uploads or tags, and it cannot be combined with any other mode flag (a usage
 error, exit 2). Its report line is
 `ship: report: REHEARSAL: <App> <version> (<build>), commit <sha>, .ipa <size>; nothing was uploaded, tagged, or kept`.
+
+## The prepare stage (`--prepare`, `--prepare-only`)
+
+Off by default. It writes to App Store Connect, so it runs only when asked:
+`--prepare` on a full ship (after the tag, before the report), or
+`--prepare-only` on its own. `--prepare` with any other mode flag, and
+`--prepare-only` with any other mode flag, is a usage error (exit 2), as is
+`--step` without `--prepare-only`. It never submits for review: nothing in
+`bin/ship.sh` calls `asc.py submit`, and a test fails if any run does.
+
+It makes three writes, in this order, each through `bin/asc.py ... --yes`
+with the everyday key (`~/.config/asc/config.json`, never `signing.json`):
+
+| Step (`--step`) | What it does | Already done when |
+| --- | --- | --- |
+| `create-version` | Reads `asc.py versions`; creates the iOS App Store version `<version>` if App Store Connect lists none (`asc.py create-version`) | the version exists in a state that can still be edited (`PREPARE_FOR_SUBMISSION`, `DEVELOPER_REJECTED`, `REJECTED`, `METADATA_REJECTED`, `INVALID_BINARY`). Any other state (in review, live) stops the stage with no write |
+| `whats-new` | Prints the Ship Card's What's New exactly, then sets it (`asc.py set-whats-new --file`, with `--locale ship.locale` when set) | the text already matches (`asc.py` says so and sends nothing) |
+| `attach-build` | Attaches the shipped build (`asc.py attach-build --build <build>`) | that build is already attached |
+
+Each step prints one line: `ship: prepare: <step>: created …`, `set`,
+`attached build N`, or `already set`. Re-running after a partial failure is
+safe: it never makes a second version, and a write already made is "already
+set". The run then prints the usual report line and a block for Joe: what is
+now filled in, what is left for him (What to Test, then review the version
+page, Add for Review, Submit), a link to the version page
+(`https://appstoreconnect.apple.com/apps/<ship.appleId>/distribution/ios/version/inflight`,
+or the Apps page when `ship.appleId` is not set; the link is not checked
+against Apple), and the Ship Card's What to Test, exactly, to paste.
+
+**What to Test is not set by the tool.** Apple's API documentation confirms
+the resource (`betaBuildLocalizations`, attribute `whatsNew`, `GET
+/v1/builds/{id}/betaBuildLocalizations`, `POST /v1/betaBuildLocalizations`,
+`PATCH /v1/betaBuildLocalizations/{id}`), but neither it nor App Store
+Connect Help gives the field's length limit, so `asc.py set-what-to-test`
+was left out rather than guess one (`docs/asc.md`). Joe pastes it: TestFlight
+→ the build → Test Details.
+
+**`--prepare-only`** is for a build already uploaded, verified, and tagged. Its
+preflight is `--verify-only`'s without the upload marker, plus: App Store
+Connect lists the build exactly once and as `VALID`, and `v<version>` on
+`origin` points at HEAD. It skips tests, build, export, upload, verify, and
+tag. `--step create-version|whats-new|attach-build` runs exactly one write:
+the way each write's first live run is made, one at a time, output read in
+between.
+
+**Where the text comes from.** Only the merged release PR's Ship Card, which
+Joe approved by merging it. Preflight (of `--prepare` and `--prepare-only`)
+takes the PR number `bin/release-build-check.sh` found, reads the PR with
+`gh pr view <n> --json number,body,mergeCommit`, checks its merge commit is
+HEAD, and parses the description. A card that does not parse stops the run
+at preflight, before anything is built, uploaded, or written, with one line
+saying why. Nothing is invented, trimmed, or reworded.
+
+### The Ship Card format the parser accepts
+
+- Two headings, each exactly once, at any level (`#` to `######`), with
+  exactly this text: `What's New (App Store)` and `What to Test (TestFlight)`
+  (straight apostrophe). Headings inside fenced code blocks are ignored.
+- A section is every line after its heading up to the next heading. That next
+  heading may be at the same or a higher level, or be the other section's
+  heading at any level; any other deeper heading (a sub-heading) is refused,
+  since the text would stop short of what Joe read.
+- The text is the section with the blank lines around it removed (Python's
+  `strip()`); Windows line endings (`\r\n`, which GitHub keeps for text typed
+  in the browser) are read as `\n`. Every other byte goes to App Store
+  Connect as written: quotes, emoji, `$`, backslashes, a leading `-`, and
+  `- ` or `1. ` list lines (Apple shows them as typed).
+- Refused, with the reason: a missing, duplicated, or empty section; a
+  placeholder (`TBD`, `TODO`, `FIXME`, `XXX`, `lorem ipsum`, any case); a
+  code block, horizontal rule, or setext underline in a section; Markdown
+  GitHub renders but Apple would show as typed or hide from Joe (`**`, `__`,
+  `` ` ``, a `](` link, `<!--` comment, `<br`); What's New over 4000
+  characters (App Store Connect Help: "Limited to 4000 characters").
+- Everything else in the description (other sections, notes) is not read.
+
+Example (made up):
+
+```markdown
+## What's New (App Store)
+A new night mode for the garden planner.
+
+Fixed: seed packets sort by sowing date again.
+
+## What to Test (TestFlight)
+1. Turn on night mode in Settings.
+2. Sort the seed list by sowing date.
+
+## QA cards
+...
+```
+
+### When a prepare write fails
+
+The upload, verify, and tag already happened and are kept. The run ends
+with exit 1 and one line:
+`ship: FAILED at prepare: uploaded, verified, and tagged; prepare failed at <step>: <reason>; run next: <toolkit>/bin/ship.sh <repo> --prepare-only`
+(with `--step <step>` kept when the run was one step). Fix the cause (the
+reason is `asc.py`'s, or App Store Connect's own), then run that command:
+writes already made report "already set". A failure before any write (the
+version list, a version past preparing) says the same. A card that does not
+parse fails at preflight instead, before the build.
 
 `--no-upload` stops after export and keeps the `.ipa` and its `ship.json`
 (app, bundle id, commit, version, build, sha256, size) in
@@ -99,7 +206,8 @@ unbound variable), the exit trap prints a FAILED line and exits 1.
 | upload | Checks the `.ipa`'s sha256 against `ship.json`, writes the upload marker, then `xcrun altool --upload-package <ipa> --api-key … --api-issuer … --p8-file-path … --output-format json` | altool fails |
 | verify | Polls `asc.py builds` every 60 s until the build shows `VALID` | the build shows `INVALID` or `FAILED`; or it is not `VALID` after `ship.verifyTimeoutMinutes` (default 60), with the last state seen, the commit, and the `--verify-only` command |
 | tag | Pushes a lightweight `v<version>` tag on the shipped commit, updates the local copy, and deletes the upload marker | the push fails |
-| report | One line: app, version, build, commit, `.ipa` size, and what was done (`REHEARSAL` for `--rehearse`, which skips upload, verify, and tag) | |
+| prepare | Only with `--prepare` or `--prepare-only` (above): creates the version, sets What's New from the Ship Card, attaches the build; never submits | any write fails (the line says upload, verify, and tag were kept, and names the `--prepare-only` command); the version is past preparing. The Ship Card is read and checked in preflight, which fails when gh cannot read the release PR, its merge commit is not HEAD, or the card does not parse |
+| report | One line: app, version, build, commit, `.ipa` size, and what was done (`REHEARSAL` for `--rehearse`, which skips upload, verify, and tag); after prepare, the block for Joe | |
 
 Scratch builds live in `~/Library/Caches/app-toolkit/ship/run-<App>.*` and are
 deleted when the run ends, pass or fail (a `--rehearse` run deletes its `.ipa`
@@ -171,6 +279,8 @@ are made up; each app's real ones live only in its own repo.
   "bundleId": "com.example.game",
   "testCommand": ["scripts/test.sh", "fast"],
   "verifyTimeoutMinutes": 60,
+  "appleId": "1234567890",
+  "locale": "en-US",
   "godot": {
     "preset": "iOS",
     "exportName": "ExampleGame",
@@ -197,6 +307,8 @@ are made up; each app's real ones live only in its own repo.
 | `bundleId` | yes | The app's bundle id: the preset's, the `.ipa`'s, and the one `asc.py builds` is asked about |
 | `testCommand` | yes | The app's fast test suite, as a command list, run from the repo root of the scratch copy |
 | `verifyTimeoutMinutes` | no, 60 | How long verify waits for `VALID` (1 to 240) |
+| `appleId` | no | The app's numeric Apple ID, as a string; only used for the version page link the prepare stage prints (no live call needed). Without it the link is App Store Connect's Apps page |
+| `locale` | no | The locale What's New is set in (`--locale`); needed when the version has more than one localization |
 | `godot.preset` | no, `scheme` | The export preset's name |
 | `godot.exportName` | no, `app` | The name Godot gives the Xcode project, scheme, and `.pck` |
 | `godot.minIOS` | no, `15.0` | The lowest `min_ios_version` allowed, and the deployment target a purchase build must have |
@@ -232,7 +344,13 @@ on a dirty tree, a preflight check, failing tests, a build check, and an
 `SHIP_HOME`, tags nothing, needs no credentials (the export uses the key if there is one), and refuses every other mode
 flag beside it; the privacy check runs on a real Godot 4.7 export's manifest
 (`tests/fixtures/`) and on copies missing each required reason; the tag, lock, and cleanup cases run for
-real against the temp repo; and no run may print a credential value. On macOS it runs `bin/ship.sh`
+real against the temp repo; the prepare cases (a fake `asc.py` that keeps
+versions, text, and attached builds, and a fake `gh pr view`) prove the order
+of the writes, `--yes` on each, the text reaching `asc.py` byte for byte,
+"already set" on a re-run with no second version, single-step mode, the
+failure line and its retry command, the `--prepare-only` preflight, every
+card refusal, the everyday key, and that no run calls `asc.py submit`; and no
+run may print a credential value. On macOS it runs `bin/ship.sh`
 with `/bin/bash`, so the smallest-config case (empty `requiredInProject`, no
 `editorPlugins` or `presetOptions`) proves the bash 3.2 expansions; on CI's
 bash 5 a copy of the toolkit whose backend exits 0 mid-build proves the
