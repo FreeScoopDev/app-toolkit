@@ -43,7 +43,8 @@
 #
 # Per-app values come from the "ship" section of <repo>/.claude/app.json
 # (lib/ship.py checks it). The build backend is chosen by ship.engine and
-# lives in lib/ship-<engine>.sh; only "godot" exists so far.
+# lives in lib/ship-<engine>.sh: "godot" (the games) or "xcode" (a native
+# Swift app). Everything that is not build-specific is here, shared.
 #
 # Never set -x here: the upload step's credentials stay inside lib/ship.py.
 #
@@ -54,6 +55,9 @@
 #                   marker lives (default ~/Library/Caches/app-toolkit/ship)
 #   SHIP_LOCK_DIR   where the one ship lock lives (default ~/Library/Caches/app-toolkit)
 #   SHIP_VERIFY_INTERVAL, SHIP_VERIFY_TIMEOUT_SECONDS  polling, in seconds
+#   SHIP_DERIVED_DATA  Xcode's DerivedData folder, where the xcode backend
+#                   deletes the test run's build of the scratch copy
+#                   (default ~/Library/Developer/Xcode/DerivedData)
 # and xcodebuild, xcrun and gh are found on PATH.
 set -euo pipefail
 
@@ -251,6 +255,9 @@ cleanup() {
     echo "ship: FAILED at ${STAGE:-setup}: the run stopped early with no reason given (a bug in ship.sh or its backend)" >&2
     code=1
   fi
+  # A backend's own tidying (the xcode backend: the tests' DerivedData). It
+  # never fails and prints nothing, so the FAILED line stays the last line.
+  if declare -F backend_cleanup >/dev/null; then backend_cleanup || true; fi
   [ -n "$WORK" ] && rm -rf -- "$WORK"
   [ "$LOCKED" = yes ] && rm -rf -- "$LOCK"
   exit $code
@@ -312,7 +319,7 @@ fi
 rm -f "$CONFIG_ERR"
 eval "$CONFIG"
 BACKEND="$TOOLKIT/lib/ship-$SHIP_ENGINE.sh"
-[ -f "$BACKEND" ] || usage_die "engine '$SHIP_ENGINE' is not supported yet (only godot so far; docs/ship.md)"
+[ -f "$BACKEND" ] || usage_die "engine '$SHIP_ENGINE' has no backend (lib/ship-$SHIP_ENGINE.sh; docs/ship.md)"
 # shellcheck source=/dev/null
 source "$BACKEND"
 
@@ -351,6 +358,24 @@ for old in "$SHIP_HOME"/run-*; do
   rm -rf -- "$old" || die "could not delete $old"
 done
 WORK=$(mktemp -d "$SHIP_HOME/run-$SHIP_APP.XXXXXX") || die "could not make a scratch folder in $SHIP_HOME"
+# The private copy of the commit that is tested and built, so nothing
+# uncommitted can ride along and nothing here writes to the repo. --shared
+# borrows its objects. Made by the tests stage, or earlier by a backend's
+# preflight commands; put back to the commit after each.
+SRC="$WORK/src"
+make_src() {
+  [ -d "$SRC" ] && return 0
+  git clone -q --shared --no-checkout "$REPO" "$SRC" || die "could not copy the repo"
+  git -C "$SRC" checkout -q --detach "$SHA" || die "could not check out ${SHA:0:7}"
+}
+# reset_src <what ran>: tracked files it touched are reset, and every file it
+# wrote (ignored ones too) is deleted, so the build is the commit as it is.
+reset_src() {
+  git -C "$SRC" checkout -q -f --detach "$SHA" || die "could not reset the build copy to ${SHA:0:7} after $1"
+  git -C "$SRC" clean -q -ffdx || die "could not delete the files $1 wrote in the build copy"
+  STATUS=$(git -C "$SRC" status --porcelain --ignored) || die "could not read git status in the build copy"
+  [ -z "$STATUS" ] || die "the build copy does not match ${SHA:0:7} after $1"
+}
 # The upload marker: written just before the upload tool runs, deleted once
 # the tag is pushed. It records app, bundle id, version, build, commit, and
 # the .ipa's sha256, so --verify-only can only tag the commit that went up.
@@ -468,6 +493,13 @@ elif [ "$MODE" != rehearse ] && [ -n "$HIGHEST" ]; then
   "${SHIPPY[@]}" build-gt "$SRC_BUILD" "$HIGHEST" \
     || die "build $SRC_BUILD is not higher than $HIGHEST, the highest App Store Connect holds; bump it in the release PR"
 fi
+# A backend's slow checks (the xcode backend: ship.xcode.preflight, e.g. a
+# QA pre-pass) come last, after every quick one, and only in runs that test
+# and build: an --upload-only build ran them in its --no-upload run.
+case "$MODE" in
+  full | no-upload | rehearse)
+    if declare -F backend_preflight_slow >/dev/null; then backend_preflight_slow; fi ;;
+esac
 if [ "$MODE" = rehearse ]; then
   passed "$SRC_VERSION ($SRC_BUILD) at ${SHA:0:7}, rehearsal: App Store Connect not asked"
 else
@@ -491,19 +523,12 @@ elif [ "$MODE" = prepare-only ]; then
   done
 else
   stage tests "${SHIP_TEST_CMD[*]}"
-  # A private copy of the commit, so nothing uncommitted can ride along and
-  # nothing here writes to the repo. --shared borrows its objects.
-  SRC="$WORK/src"
-  git clone -q --shared --no-checkout "$REPO" "$SRC" || die "could not copy the repo"
-  git -C "$SRC" checkout -q --detach "$SHA" || die "could not check out ${SHA:0:7}"
+  make_src
   ( cd "$SRC" && logged tests "${SHIP_TEST_CMD[@]}" ) || die "the tests failed (${SHIP_TEST_CMD[*]})"
   # Tests may touch tracked files (an import rewriting a resource); the build
   # is made from the commit as it is.
   # Files the tests wrote (ignored ones too) would otherwise be exported.
-  git -C "$SRC" checkout -q -f --detach "$SHA" || die "could not reset the build copy to ${SHA:0:7} after the tests"
-  git -C "$SRC" clean -q -ffdx || die "could not delete the files the tests wrote in the build copy"
-  STATUS=$(git -C "$SRC" status --porcelain --ignored) || die "could not read git status in the build copy"
-  [ -z "$STATUS" ] || die "the build copy does not match ${SHA:0:7} after the tests"
+  reset_src "the tests"
   passed
 
   stage build "$SHIP_ENGINE"
@@ -548,6 +573,9 @@ PLIST
   [ "$IPA_BUNDLE_ID" = "$SHIP_BUNDLE_ID" ] || die "the .ipa's bundle id is $IPA_BUNDLE_ID, not $SHIP_BUNDLE_ID"
   [ "$IPA_VERSION" = "$SRC_VERSION" ] && [ "$IPA_BUILD" = "$SRC_BUILD" ] \
     || die "the .ipa is $IPA_VERSION ($IPA_BUILD), the source says $SRC_VERSION ($SRC_BUILD)"
+  # A backend's own checks on the .ipa (the xcode backend: every embedded
+  # app and extension carries the same version and build).
+  if declare -F backend_check_ipa >/dev/null; then backend_check_ipa "${IPAS[0]}"; fi
   if [ "$MODE" = rehearse ]; then
     # A rehearsal keeps nothing: no .ipa, no ship.json, no upload marker, so
     # no --upload-only run can ever send what it built.

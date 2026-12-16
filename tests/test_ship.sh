@@ -121,12 +121,22 @@ def opt(name):
 brk = os.environ.get("FAKE_XCB_BREAK", "")
 if a and a[0] == "archive":
     if brk == "archive-fail":
+        print("Command line invocation:\n    /usr/bin/xcodebuild " + " ".join(a))
         sys.exit("** ARCHIVE FAILED **")
+    if brk == "archive-key-denied" and "-authenticationKeyPath" in a:
+        sys.exit("error: No signing certificate for the key")
     pbx = open(os.path.join(opt("-project"), "project.pbxproj")).read()
     os.makedirs(opt("-archivePath"))
-    json.dump({"version": re.search(r"MARKETING_VERSION = (.*);", pbx).group(1),
-               "build": re.search(r"CURRENT_PROJECT_VERSION = (.*);", pbx).group(1),
-               "name": os.path.basename(opt("-scheme"))},
+    xcconfig = os.path.join(os.path.dirname(opt("-project")), "Versions.xcconfig")
+    if os.path.exists(xcconfig):
+        # A native project: what it was given, and its version from the xcconfig.
+        root = os.path.dirname(opt("-project"))
+        seen = sorted(os.path.relpath(os.path.join(d, f), root) for d, ds, fs in os.walk(root) if ".git" not in d.split(os.sep) for f in fs)
+        open(os.environ["FAKE_LOG"], "a").write("xcode-input " + " ".join(seen) + "\n")
+        pbx = open(xcconfig).read().replace("\n", ";\n")
+    json.dump({"version": re.search(r"MARKETING_VERSION = (.*?);", pbx).group(1),
+               "build": re.search(r"CURRENT_PROJECT_VERSION = (.*?);", pbx).group(1),
+               "name": os.path.basename(opt("-scheme")), "native": os.path.exists(xcconfig)},
               open(os.path.join(opt("-archivePath"), "fake.json"), "w"))
 elif "-exportArchive" in a:
     # The real xcodebuild prints its whole command line, key arguments included.
@@ -142,9 +152,23 @@ elif "-exportArchive" in a:
     plist = {"CFBundleIdentifier": "com.example.other" if brk == "ipa-bundle" else os.environ["FAKE_BUNDLE"],
              "CFBundleShortVersionString": info["version"],
              "CFBundleVersion": "1" if brk == "ipa-build" else info["build"]}
+    app = f"Payload/{info['name']}.app"
+    if info.get("native"):
+        plist["ITSAppUsesNonExemptEncryption"] = brk == "ipa-encryption"
     with zipfile.ZipFile(os.path.join(out, info["name"] + ".ipa"), "w") as z:
-        z.writestr(f"Payload/{info['name']}.app/Info.plist", plistlib.dumps(plist))
-        z.writestr(f"Payload/{info['name']}.app/{info['name']}", os.urandom(4096))
+        z.writestr(f"{app}/Info.plist", plistlib.dumps(plist))
+        z.writestr(f"{app}/{info['name']}", os.urandom(4096))
+        if info.get("native"):
+            ext = {"CFBundleIdentifier": plist["CFBundleIdentifier"] + ".Widgets",
+                   "CFBundleShortVersionString": "9.9" if brk == "appex-version" else info["version"],
+                   "CFBundleVersion": "1" if brk == "appex-build" else info["build"]}
+            z.writestr(f"{app}/PlugIns/Widgets.appex/Info.plist", plistlib.dumps(ext))
+            # A framework may carry its own version: never checked.
+            z.writestr(f"{app}/Frameworks/Lib.framework/Info.plist", plistlib.dumps({"CFBundleShortVersionString": "0.1", "CFBundleVersion": "3"}))
+            if brk != "ipa-privacy":
+                z.writestr(f"{app}/PrivacyInfo.xcprivacy", plistlib.dumps({"NSPrivacyTracking": False}))
+            if brk == "ipa-xctest":
+                z.writestr(f"{app}/PlugIns/AppTests.xctest/Info.plist", plistlib.dumps({}))
 else:
     sys.exit("fake xcodebuild: unexpected " + " ".join(a))
 EOF
@@ -398,7 +422,7 @@ ship() {
   CODE=0
   OUT=$(env HOME="$T/fakehome" PATH="$FB:$PATH" SHIP_ASC="$FB/asc.py" GODOT="$FB/godot" \
     SHIP_HOME="$T/shiphome" SHIP_LOCK_DIR="$T/lock" SHIP_VERIFY_INTERVAL=0.1 SHIP_VERIFY_TIMEOUT_SECONDS=1 \
-    "$SHIP_BASH" "${SHIP_SCRIPT:-$K/bin/ship.sh}" "$@" 2>&1) || CODE=$?
+    SHIP_DERIVED_DATA="$T/dd" "$SHIP_BASH" "${SHIP_SCRIPT:-$K/bin/ship.sh}" "$@" 2>&1) || CODE=$?
   printf '%s\n' "$OUT" >>"$ALL_OUT"
 }
 uploads() { grep -c . "$FAKE_UPLOADS" || true; }
@@ -430,7 +454,7 @@ ship "$T/noship"
 [[ $CODE -eq 2 ]] && grep -q 'no "ship" section' <<<"$OUT" && ok "ship: refuses an app.json with no ship section" || bad "ship: no ship section (exit $CODE): $OUT"
 cp -r "$A" "$T/xcodeapp"; sed -i.bak 's/"engine": "godot"/"engine": "xcode"/' "$T/xcodeapp/.claude/app.json"
 ship "$T/xcodeapp"
-[[ $CODE -eq 2 ]] && grep -q "engine 'xcode' is not supported yet" <<<"$OUT" && ok "ship: an engine with no backend is refused" || bad "ship: xcode engine (exit $CODE): $OUT"
+[[ $CODE -eq 2 ]] && grep -q "ship.godot is only for engine godot, and ship.engine is xcode" <<<"$OUT" && ok "ship: another engine's section is refused" || bad "ship: xcode engine with a godot section (exit $CODE): $OUT"
 sed -i.bak 's/"teamId": "ABCDE12345"/"teamId": "short"/' "$T/xcodeapp/.claude/app.json"
 ship "$T/xcodeapp"
 [[ $CODE -eq 2 ]] && grep -q 'teamId must be' <<<"$OUT" && ok "ship: a malformed team id is refused" || bad "ship: bad team id (exit $CODE): $OUT"
@@ -1367,6 +1391,625 @@ sed -i.bak 's/"appleId": "12ab"/"locale": "English"/' "$T/badid/.claude/app.json
 ship "$T/badid"
 [[ $CODE -eq 2 ]] && grep -q 'ship.locale must be' <<<"$OUT" && ok "ship: a malformed locale is refused" || bad "ship: bad locale (exit $CODE): $OUT"
 rm -rf "$T/badid"
+
+# === The xcode engine: a native Swift app ==========================================================================
+# A second fixture app, a native Xcode project shaped like PlowR's: an app
+# target and a widget extension in synchronized folders, a unit-test target,
+# every configuration based on Versions.xcconfig. The same fakes run it: the
+# fake xcodebuild archives it from the xcconfig's version and exports an .ipa
+# with the extension inside. Every check that reads the project runs on
+# Linux, from lib/ship.py, before anything is built.
+export FAKE_BUNDLE="com.example.xship"
+git init -q --bare "$T/xorigin.git"
+git -C "$T/xorigin.git" symbolic-ref HEAD refs/heads/main
+git clone -q "$T/xorigin.git" "$T/xapp" 2>/dev/null
+A="$T/xapp"
+git -C "$A" checkout -q -b main
+mkdir -p "$A/.claude" "$A/scripts" "$A/changelog.d" "$A/XShip.xcodeproj" "$A/XShip/Assets.xcassets/AppIcon.appiconset" "$A/XShipWidgets" "$A/XShipTests"
+cat >"$A/.claude/app.json" <<'EOF'
+{
+  "app": "XShip",
+  "project": "XShip.xcodeproj",
+  "scheme": "XShip",
+  "unitTestTarget": "XShipTests",
+  "lintExcluded": [],
+  "versionSource": "Versions.xcconfig",
+  "ship": {
+    "engine": "xcode",
+    "teamId": "ABCDE12345",
+    "bundleId": "com.example.xship",
+    "testCommand": ["scripts/test.sh", "--unit-only"],
+    "xcode": {
+      "project": "XShip.xcodeproj",
+      "scheme": "XShip",
+      "versionFile": "Versions.xcconfig",
+      "preflight": [
+        {"command": ["scripts/schema.sh", "cloudkit/production.ckdb"], "ifExists": "cloudkit/production.ckdb"},
+        ["scripts/qa.sh", "{commit}", "{toolkit}"]
+      ]
+    }
+  }
+}
+EOF
+cat >"$A/Versions.xcconfig" <<'EOF'
+// Version numbers for every target.
+MARKETING_VERSION = 2.0.0
+CURRENT_PROJECT_VERSION = 30
+EOF
+# xsetting <target> <line>: one more build setting in both of a target's configurations.
+cat >"$A/XShip.xcodeproj/project.pbxproj" <<'EOF'
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXFileReference section */
+		F1 /* XShip.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = XShip.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F2 /* XShipWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = XShipWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F3 /* XShipTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = XShipTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F4 /* Versions.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Versions.xcconfig; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		E1 /* Exceptions for "XShip" folder in "XShip" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = T1 /* XShip */;
+		};
+		E2 /* Exceptions for "XShipWidgets" folder in "XShipWidgets" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = T2 /* XShipWidgets */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		G1 /* XShip */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				E1 /* Exceptions for "XShip" folder in "XShip" target */,
+			);
+			path = XShip;
+			sourceTree = "<group>";
+		};
+		G2 /* XShipWidgets */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				E2 /* Exceptions for "XShipWidgets" folder in "XShipWidgets" target */,
+			);
+			path = XShipWidgets;
+			sourceTree = "<group>";
+		};
+		G3 /* XShipTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = XShipTests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXGroup section */
+		M1 = {
+			isa = PBXGroup;
+			children = (
+				F4 /* Versions.xcconfig */,
+				G1 /* XShip */,
+				G2 /* XShipWidgets */,
+				G3 /* XShipTests */,
+				P1 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		P1 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F1 /* XShip.app */,
+				F2 /* XShipWidgets.appex */,
+				F3 /* XShipTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		T1 /* XShip */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = L1 /* Build configuration list for PBXNativeTarget "XShip" */;
+			buildPhases = (
+			);
+			fileSystemSynchronizedGroups = (
+				G1 /* XShip */,
+			);
+			name = XShip;
+			productReference = F1 /* XShip.app */;
+			productType = "com.apple.product-type.application";
+		};
+		T2 /* XShipWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = L2 /* Build configuration list for PBXNativeTarget "XShipWidgets" */;
+			buildPhases = (
+			);
+			fileSystemSynchronizedGroups = (
+				G2 /* XShipWidgets */,
+			);
+			name = XShipWidgets;
+			productReference = F2 /* XShipWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		T3 /* XShipTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = L3 /* Build configuration list for PBXNativeTarget "XShipTests" */;
+			buildPhases = (
+			);
+			fileSystemSynchronizedGroups = (
+				G3 /* XShipTests */,
+			);
+			name = XShipTests;
+			productReference = F3 /* XShipTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		R1 /* Project object */ = {
+			isa = PBXProject;
+			buildConfigurationList = L0 /* Build configuration list for PBXProject "XShip" */;
+			mainGroup = M1;
+			productRefGroup = P1 /* Products */;
+			targets = (
+				T1 /* XShip */,
+				T2 /* XShipWidgets */,
+				T3 /* XShipTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin XCBuildConfiguration section */
+		C0D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F4 /* Versions.xcconfig */;
+			buildSettings = {
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				SDKROOT = iphoneos;
+			};
+			name = Debug;
+		};
+		C0R /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = F4 /* Versions.xcconfig */;
+			buildSettings = {
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				SDKROOT = iphoneos;
+			};
+			name = Release;
+		};
+		C1D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				/* app-debug */
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = ABCDE12345;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = XShip/Info.plist;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "© 2026 Example; \"quoted\"";
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.xship;
+			};
+			name = Debug;
+		};
+		C1R /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				/* app-release */
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = ABCDE12345;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = XShip/Info.plist;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "© 2026 Example; \"quoted\"";
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.xship;
+			};
+			name = Release;
+		};
+		C2D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				/* ext-debug */
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = ABCDE12345;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = XShipWidgets/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.xship.Widgets;
+			};
+			name = Debug;
+		};
+		C2R /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				/* ext-release */
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = ABCDE12345;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = XShipWidgets/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.xship.Widgets;
+			};
+			name = Release;
+		};
+		C3D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = ZZZZZ99999;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.other.tests;
+			};
+			name = Debug;
+		};
+		C3R /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = ZZZZZ99999;
+				PRODUCT_BUNDLE_IDENTIFIER = com.example.other.tests;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		L0 /* Build configuration list for PBXProject "XShip" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C0D /* Debug */,
+				C0R /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		L1 /* Build configuration list for PBXNativeTarget "XShip" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C1D /* Debug */,
+				C1R /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		L2 /* Build configuration list for PBXNativeTarget "XShipWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C2D /* Debug */,
+				C2R /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		L3 /* Build configuration list for PBXNativeTarget "XShipTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C3D /* Debug */,
+				C3R /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = R1 /* Project object */;
+}
+EOF
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>CFBundleIconName</key>\n\t<string>AppIcon</string>\n</dict>\n</plist>\n' >"$A/XShip/Info.plist"
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>CFBundleShortVersionString</key>\n\t<string>$(MARKETING_VERSION)</string>\n\t<key>CFBundleVersion</key>\n\t<string>$(CURRENT_PROJECT_VERSION)</string>\n</dict>\n</plist>\n' >"$A/XShipWidgets/Info.plist"
+python3 - "$A/XShip/PrivacyInfo.xcprivacy" "$A/XShip/Assets.xcassets/AppIcon.appiconset" <<'PY2'
+import json, plistlib, struct, sys, zlib
+plistlib.dump({"NSPrivacyTracking": False, "NSPrivacyCollectedDataTypes": [{"NSPrivacyCollectedDataType": "NSPrivacyCollectedDataTypePreciseLocation"}],
+               "NSPrivacyAccessedAPITypes": [{"NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults",
+                                              "NSPrivacyAccessedAPITypeReasons": ["CA92.1"]}]}, open(sys.argv[1], "wb"))
+def png(color_type):
+    ch = {2: 3, 6: 4}[color_type]
+    raw = b"".join(b"\0" + b"\x80" * (1024 * ch) for _ in range(1024))
+    def chunk(k, d):
+        return struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, color_type, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+d = sys.argv[2]
+open(d + "/appstore.png", "wb").write(png(2))
+open(d + "/appstore-dark.png", "wb").write(png(6))   # a dark icon may be transparent
+open(d + "/alpha.png", "wb").write(png(6))           # for the alpha case
+json.dump({"images": [{"filename": "appstore.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"},
+                      {"filename": "appstore-dark.png", "appearances": [{"appearance": "luminosity", "value": "dark"}],
+                       "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
+           "info": {"author": "xcode", "version": 1}}, open(d + "/Contents.json", "w"), indent=2)
+PY2
+echo "// app" >"$A/XShip/App.swift"; echo "// widget" >"$A/XShipWidgets/Widget.swift"; echo "// test" >"$A/XShipTests/Tests.swift"
+echo "# changelog.d" >"$A/changelog.d/README.md"
+printf 'build/\n*.xcuserstate\n' >"$A/.gitignore"
+# The test command: logs where it ran, touches a tracked file, writes files,
+# and, like xcodebuild test, leaves a DerivedData folder for the copy.
+cat >"$A/scripts/test.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "tests $* in $(pwd)" >>"$FAKE_LOG"
+echo "// touched by the tests" >>XShip/App.swift
+echo "written by the tests" >untracked-from-tests.txt
+mkdir -p build && echo cache >build/built-by-tests
+dd="$SHIP_DERIVED_DATA/XShip-fake$$"; mkdir -p "$dd"
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>WorkspacePath</key><string>%s</string></dict></plist>\n' "$(pwd)/XShip.xcodeproj" >"$dd/info.plist"
+exit "${FAKE_TEST_EXIT:-0}"
+EOF
+cat >"$A/scripts/qa.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "qa $* in $(pwd)" >>"$FAKE_LOG"
+echo "written by the pre-pass" >qa-report.txt
+exit "${FAKE_QA_EXIT:-0}"
+EOF
+cat >"$A/scripts/schema.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "schema $* in $(pwd)" >>"$FAKE_LOG"
+exit "${FAKE_SCHEMA_EXIT:-0}"
+EOF
+chmod +x "$A"/scripts/*.sh
+# xrelease <subject>: as release(), for the xcode app.
+xrelease() {
+  git -C "$A" add -A
+  git -C "$A" commit -qm "$1 (#$N_PR)"
+  git -C "$A" push -q origin main 2>/dev/null
+  printf '[{"headRefName":"chore/release-x","title":"Release x","mergeCommit":{"oid":"%s"},"mergedAt":"2026-12-%02dT00:00:00Z","number":%d}]\n' \
+    "$(git -C "$A" rev-parse HEAD)" "$((N_PR % 28 + 1))" "$N_PR" >"$FAKE_GH_PRS"
+  N_PR=$((N_PR + 1))
+}
+# xchange <file> <python expression on s> <subject>: edit a file and release it.
+xedit() {
+  python3 - "$A/$1" "$2" <<'PY2'
+import sys
+p = sys.argv[1]; s = open(p, encoding="utf-8").read()
+out = eval(sys.argv[2])
+assert out != s, "edit changed nothing"
+open(p, "w", encoding="utf-8").write(out)
+PY2
+}
+xchange() { xedit "$1" "$2"; xrelease "$3"; }
+PBX=XShip.xcodeproj/project.pbxproj
+xrelease "Release 2.0.0"
+XREL=$(git -C "$A" rev-parse HEAD)
+echo "29 VALID" >"$FAKE_ASC_BUILDS"
+rm -rf "$T/shiphome" "$T/dd"; mkdir -p "$T/dd/Other-keep"
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>WorkspacePath</key><string>%s</string></dict></plist>\n' "$T/elsewhere/Other.xcodeproj" >"$T/dd/Other-keep/info.plist"
+# nothing_left: no scratch folder, lock, or DerivedData of a scratch copy; the unrelated DerivedData stays.
+nothing_left() { [[ -z "$(ls -d "$T/shiphome"/run-* 2>/dev/null)" && ! -e "$T/lock/ship.lock" && "$(ls -A "$T/dd")" == Other-keep ]]; }
+
+# --- config ---------------------------------------------------------------------------------------------
+python3 "$K/lib/app_config.py" "$A" >/dev/null && ok "xcode: app_config.py accepts the ship section" || bad "xcode: app_config.py rejects it"
+CFG=$(python3 "$K/lib/ship.py" config "$A")
+grep -q "^SHIP_XC_PREFLIGHT_COUNT=2$" <<<"$CFG" && grep -q "^SHIP_XC_PREFLIGHT_IF_0=cloudkit/production.ckdb$" <<<"$CFG" \
+  && grep -q "^SHIP_XC_VERSION_KEY=MARKETING_VERSION$" <<<"$CFG" && grep -q "^SHIP_XC_APP_TARGET=XShip$" <<<"$CFG" \
+  && ok "xcode config: keys, defaults (versionKey, appTarget), and the preflight list" || bad "xcode config: $CFG"
+# xbadcfg <label> <python statement on x, ship.xcode> <reason>: a config error, exit 2, before anything runs.
+xbadcfg() {
+  rm -rf "$T/xbad"; cp -R "$A" "$T/xbad"
+  python3 - "$T/xbad/.claude/app.json" "$2" <<'PY2'
+import json, sys
+cfg = json.load(open(sys.argv[1])); x = cfg["ship"]["xcode"]; ship = cfg["ship"]
+exec(sys.argv[2])
+json.dump(cfg, open(sys.argv[1], "w"))
+PY2
+  local t0; t0=$(calls tests)
+  ship "$T/xbad"
+  [[ $CODE -eq 2 ]] && grep -q -- "$3" <<<"$OUT" && [[ $(calls tests) -eq $t0 ]] && ok "xcode config: $1" || bad "xcode config: $1 (exit $CODE): $OUT"
+}
+xbadcfg "an unknown ship.xcode key is refused" 'x["schemes"] = "X"' "unknown keys in ship.xcode (typo?): schemes"
+xbadcfg "no ship.xcode section is refused" 'del ship["xcode"]' "ship.xcode must be an object for engine xcode"
+xbadcfg "a godot section beside engine xcode is refused" 'ship["godot"] = {}' "ship.godot is only for engine godot"
+xbadcfg "a project outside the repo is refused" 'x["project"] = "../Other.xcodeproj"' "ship.xcode.project must be a path inside the repo ending in .xcodeproj"
+xbadcfg "a version file that is not an .xcconfig is refused" 'x["versionFile"] = "Info.plist"' "versionFile must be a path inside the repo ending in .xcconfig"
+xbadcfg "an unknown {token} in a preflight command is refused" 'x["preflight"][1] = ["scripts/qa.sh", "{comit}"]' "uses {comit}; only {commit}, {toolkit} are replaced"
+xbadcfg "an empty preflight command is refused" 'x["preflight"].append([])' "preflight\[2\] must be a command"
+xbadcfg "an unknown key in a preflight entry is refused" 'x["preflight"][0]["if"] = "x"' "unknown keys in ship.xcode.preflight\[0\]"
+xbadcfg "equal version and build keys are refused" 'x["buildKey"] = "MARKETING_VERSION"' "versionKey and buildKey must differ"
+rm -rf "$T/xbad"
+
+# --- preflight: each new check stops the run before the tests, the commands, and the build ----------------------
+# xfails_pre <fails_before_upload args>: and no preflight command, test, or build ran.
+xfails_pre() {
+  local t q x; t=$(calls tests); q=$(calls qa); x=$(calls xcodebuild)
+  fails_before_upload "$@"
+  [[ $(calls tests) -eq $t && $(calls qa) -eq $q && $(calls xcodebuild) -eq $x ]] \
+    || bad "$1: it reached the preflight commands, the tests, or the build (qa $q -> $(calls qa), tests $t -> $(calls tests))"
+}
+xchange Versions.xcconfig 's.replace("MARKETING_VERSION = 2.0.0\n", "")' "drop version"
+xfails_pre "xcode: a missing version stops the run" preflight "version missing: no MARKETING_VERSION in Versions.xcconfig"
+xchange Versions.xcconfig 's.replace("// Version", "MARKETING_VERSION = 2.0.0\n// Version")' "restore version"
+xchange Versions.xcconfig 's.replace("= 2.0.0", "= 2.0.b")' "odd version"
+xfails_pre "xcode: a malformed version stops the run" preflight "version '2.0.b' in Versions.xcconfig is not a version"
+xchange Versions.xcconfig 's.replace("= 2.0.b", "= 2.0.0.1")' "four-part version"
+xfails_pre "xcode: a four-part version stops the run" preflight "version '2.0.0.1' in Versions.xcconfig is not a version"
+xchange Versions.xcconfig 's.replace("= 2.0.0.1", "= 2.0.0")' "restore version"
+xchange Versions.xcconfig 's.replace("= 30", "= 30b")' "odd build"
+xfails_pre "xcode: a build that is not a whole number stops the run" preflight "build '30b' in Versions.xcconfig is not a whole number"
+xchange Versions.xcconfig 's.replace("CURRENT_PROJECT_VERSION = 30b\n", "")' "drop build"
+xfails_pre "xcode: a missing build stops the run" preflight "build missing: no CURRENT_PROJECT_VERSION in Versions.xcconfig"
+xchange Versions.xcconfig 's + "CURRENT_PROJECT_VERSION = 30\nCURRENT_PROJECT_VERSION = 31\n"' "build twice"
+xfails_pre "xcode: a build set twice in the version file stops the run" preflight "build mismatch: Versions.xcconfig sets CURRENT_PROJECT_VERSION 2 times"
+xchange Versions.xcconfig 's.replace("CURRENT_PROJECT_VERSION = 31\n", "")' "build once"
+xchange "$PBX" 's.replace("/* ext-release */", "CURRENT_PROJECT_VERSION = 31;")' "widget build"
+xfails_pre "xcode: an extension whose build differs stops the run" preflight "build mismatch: target XShipWidgets (Release) has CURRENT_PROJECT_VERSION 31, Versions.xcconfig says 30"
+xchange "$PBX" 's.replace("CURRENT_PROJECT_VERSION = 31;", "/* ext-release */").replace("/* ext-debug */", "MARKETING_VERSION = 1.0;")' "widget version, Debug"
+xfails_pre "xcode: an extension whose version differs in Debug stops the run" preflight "version mismatch: target XShipWidgets (Debug) has MARKETING_VERSION 1.0, Versions.xcconfig says 2.0.0"
+xchange "$PBX" 's.replace("MARKETING_VERSION = 1.0;", "MARKETING_VERSION = \"$(inherited)\";")' "widget inherits"
+ship "$A" --rehearse
+[[ $CODE -eq 0 ]] && ok "xcode: a target that sets \$(inherited) takes the version file's value" || bad "xcode: \$(inherited) (exit $CODE): $(tail -n 3 <<<"$OUT")"
+xchange "$PBX" 's.replace("MARKETING_VERSION = \"$(inherited)\";", "MARKETING_VERSION = \"$(APP_VERSION)\";")' "widget reference"
+xfails_pre "xcode: a version the check cannot resolve stops the run" preflight "sets MARKETING_VERSION = \$(APP_VERSION) in its target settings; only a plain value"
+xchange "$PBX" 's.replace("MARKETING_VERSION = \"$(APP_VERSION)\";", "\"MARKETING_VERSION[sdk=iphoneos*]\" = 2.0.0;")' "conditional"
+xfails_pre "xcode: a conditional version stops the run" preflight "a conditional MARKETING_VERSION is not supported"
+xchange "$PBX" 's.replace("\"MARKETING_VERSION[sdk=iphoneos*]\" = 2.0.0;", "/* ext-debug */")' "restore widget"
+xchange "$PBX" 's.replace("baseConfigurationReference = F4 /* Versions.xcconfig */;\n\t\t\tbuildSettings = {\n\t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = 26.0;\n\t\t\t\tSDKROOT = iphoneos;\n\t\t\t};\n\t\t\tname = Release;", "buildSettings = {\n\t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = 26.0;\n\t\t\t\tSDKROOT = iphoneos;\n\t\t\t};\n\t\t\tname = Release;")' "Release not on the xcconfig"
+xfails_pre "xcode: a configuration not based on the version file stops the run" preflight "version missing: target XShip (Release) has no MARKETING_VERSION; is its configuration based on Versions.xcconfig"
+git -C "$A" checkout -q "$XREL" -- "$PBX"; xrelease "restore project"
+xedit XShipWidgets/Info.plist 's.replace("$(CURRENT_PROJECT_VERSION)", "12")'; xrelease "widget plist build"
+xfails_pre "xcode: an extension Info.plist that writes its own build stops the run" preflight "build mismatch: XShipWidgets/Info.plist (target XShipWidgets) has CFBundleVersion 12"
+git -C "$A" checkout -q "$XREL" -- XShipWidgets/Info.plist; xrelease "restore widget plist"
+xchange "$PBX" 's.replace("PRODUCT_BUNDLE_IDENTIFIER = com.example.xship;\n\t\t\t};\n\t\t\tname = Release;", "PRODUCT_BUNDLE_IDENTIFIER = com.example.wrong;\n\t\t\t};\n\t\t\tname = Release;")' "app bundle"
+xfails_pre "xcode: an app bundle id that differs from app.json stops the run" preflight "target 'XShip' has bundle id 'com.example.wrong', app.json ship.bundleId is 'com.example.xship'"
+git -C "$A" checkout -q "$XREL" -- "$PBX"; xrelease "restore project"
+xchange "$PBX" 's.replace("/* app-release */\n\t\t\t\tCODE_SIGN_STYLE = Automatic;\n\t\t\t\tDEVELOPMENT_TEAM = ABCDE12345;", "CODE_SIGN_STYLE = Automatic;\n\t\t\t\tDEVELOPMENT_TEAM = ZZZZZ99999;")' "app team"
+xfails_pre "xcode: an app team that differs from app.json stops the run" preflight "target 'XShip' has team 'ZZZZZ99999', app.json ship.teamId differs"
+git -C "$A" checkout -q "$XREL" -- "$PBX"; xrelease "restore project"
+xchange "$PBX" 's.replace("/* ext-release */\n\t\t\t\tCODE_SIGN_STYLE = Automatic;\n\t\t\t\tDEVELOPMENT_TEAM = ABCDE12345;", "CODE_SIGN_STYLE = Automatic;\n\t\t\t\tDEVELOPMENT_TEAM = ZZZZZ99999;")' "widget team"
+xfails_pre "xcode: an extension whose team differs stops the run" preflight "target XShipWidgets (Release) has team ZZZZZ99999, app.json ship.teamId differs"
+git -C "$A" checkout -q "$XREL" -- "$PBX"; xrelease "restore project"
+xchange "$PBX" 's.replace("com.example.xship.Widgets;\n\t\t\t};\n\t\t\tname = Release;", "com.example.xshipWidgets;\n\t\t\t};\n\t\t\tname = Release;")' "widget bundle"
+xfails_pre "xcode: an extension bundle id not under the app's stops the run" preflight "target XShipWidgets (Release) has bundle id com.example.xshipWidgets, which is not under com.example.xship"
+git -C "$A" checkout -q "$XREL" -- "$PBX"; xrelease "restore project"
+xchange "$PBX" 's.replace("INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;\n\t\t\t\tINFOPLIST_KEY_NSHumanReadableCopyright = \"© 2026 Example; \\\"quoted\\\"\";\n\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = com.example.xship;\n\t\t\t};\n\t\t\tname = Release;", "INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = YES;\n\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = com.example.xship;\n\t\t\t};\n\t\t\tname = Release;")' "encryption yes"
+xfails_pre "xcode: ITSAppUsesNonExemptEncryption YES (build setting) stops the run" preflight "ITSAppUsesNonExemptEncryption isn't NO in the build setting INFOPLIST_KEY_ITSAppUsesNonExemptEncryption"
+xchange "$PBX" 's.replace("INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = YES;\n", "")' "encryption absent"
+xfails_pre "xcode: ITSAppUsesNonExemptEncryption absent stops the run" preflight "ITSAppUsesNonExemptEncryption is not set for target XShip (Release)"
+xchange XShip/Info.plist 's.replace("</dict>", "\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>\n</dict>")' "encryption in the plist"
+ship "$A" --rehearse
+[[ $CODE -eq 0 ]] && ok "xcode: ITSAppUsesNonExemptEncryption NO in the Info.plist file alone passes" || bad "xcode: plist encryption key (exit $CODE): $(tail -n 3 <<<"$OUT")"
+xchange XShip/Info.plist 's.replace("<false/>", "<true/>")' "encryption true in the plist"
+xfails_pre "xcode: ITSAppUsesNonExemptEncryption true in the Info.plist stops the run" preflight "ITSAppUsesNonExemptEncryption isn't NO in XShip/Info.plist"
+git -C "$A" checkout -q "$XREL" -- "$PBX" XShip/Info.plist; xrelease "restore project"
+git -C "$A" rm -q XShip/PrivacyInfo.xcprivacy; xrelease "no privacy manifest"
+xfails_pre "xcode: no privacy manifest in the app target stops the run" preflight "target XShip has 0 privacy manifests"
+git -C "$A" checkout -q "$XREL" -- XShip/PrivacyInfo.xcprivacy
+xchange "$PBX" 's.replace("\t\t\t\tInfo.plist,\n\t\t\t);\n\t\t\ttarget = T1", "\t\t\t\tInfo.plist,\n\t\t\t\tPrivacyInfo.xcprivacy,\n\t\t\t);\n\t\t\ttarget = T1")' "privacy manifest excluded"
+xfails_pre "xcode: a privacy manifest excluded from the app target stops the run" preflight "target XShip has 0 privacy manifests"
+git -C "$A" checkout -q "$XREL" -- "$PBX"; xrelease "restore project"
+python3 - "$A/XShip/PrivacyInfo.xcprivacy" <<'PY2'
+import plistlib, sys
+d = plistlib.load(open(sys.argv[1], "rb")); d["NSPrivacyAccessedAPITypes"][0]["NSPrivacyAccessedAPITypeReasons"] = []
+plistlib.dump(d, open(sys.argv[1], "wb"))
+PY2
+xrelease "privacy reason gone"
+xfails_pre "xcode: a required-reason API with no reason stops the run" preflight "privacy manifest lists NSPrivacyAccessedAPICategoryUserDefaults with no reason"
+git -C "$A" checkout -q "$XREL" -- XShip/PrivacyInfo.xcprivacy; xrelease "restore privacy manifest"
+xchange XShip/Assets.xcassets/AppIcon.appiconset/Contents.json 's.replace("\"appstore.png\"", "\"alpha.png\"")' "icon with alpha"
+xfails_pre "xcode: a 1024 App Store icon with alpha stops the run" preflight "the 1024 icon alpha.png has an alpha channel"
+git -C "$A" checkout -q "$XREL" -- XShip/Assets.xcassets; xrelease "restore icon"
+nothing_left && ok "xcode: the failed preflights left nothing behind" || bad "xcode: left $(ls -A "$T/shiphome" "$T/dd" 2>&1)"
+
+# --- preflight commands ------------------------------------------------------------------------------------------
+XHEAD=$(git -C "$A" rev-parse HEAD)
+X_T=$(calls tests)
+FAKE_QA_EXIT=1 fails_before_upload "xcode: a failing preflight command stops the run before the tests" preflight "preflight command failed: scripts/qa.sh {commit} {toolkit}"
+[[ $(calls tests) -eq $X_T ]] && grep -q "^ship: preflight: skipped scripts/schema.sh cloudkit/production.ckdb (no cloudkit/production.ckdb in the commit)$" <<<"$OUT" \
+  && ok "xcode: a command whose ifExists file is not in the commit is skipped, and says so" || bad "xcode: ifExists skip: $(grep -e preflight <<<"$OUT")"
+grep -q "^qa $XHEAD $K in $T/shiphome/run-XShip\.[^/]*/src$" "$FAKE_LOG" \
+  && ok "xcode: preflight commands run in the scratch copy, with {commit} and {toolkit} replaced" || bad "xcode: qa call: $(grep '^qa' "$FAKE_LOG")"
+mkdir -p "$A/cloudkit"; echo "DEFINE SCHEMA" >"$A/cloudkit/production.ckdb"; xrelease "schema export"
+X_Q=$(calls qa)
+FAKE_SCHEMA_EXIT=1 fails_before_upload "xcode: a failing ifExists command stops the run when its file is there" preflight "preflight command failed: scripts/schema.sh cloudkit/production.ckdb"
+[[ $(calls qa) -eq $X_Q ]] && ok "xcode: preflight commands run in order and stop at the first failure" || bad "xcode: qa ran after the schema failed"
+
+# --- --rehearse: preflight commands, tests, archive, export; nothing kept --------------------------------------------
+XU0=$(uploads); X_T=$(calls tests); X_Q=$(calls qa); X_S=$(calls schema); X_A=$(calls "xcodebuild archive"); X_E=$(grep -c -- '-exportArchive' "$FAKE_LOG" || true)
+echo "40 VALID" >"$FAKE_ASC_BUILDS"   # above the source's 30: only a rehearsal passes
+echo "branch work" >"$A/branch.txt"; git -C "$A" add -A; git -C "$A" commit -qm "release PR branch"
+XRH=$(git -C "$A" rev-parse HEAD)
+ship "$A" --rehearse
+if [[ $CODE -eq 0 ]] && grep -q "^ship: report: REHEARSAL: XShip 2.0.0 (30), commit ${XRH:0:7}, .ipa [0-9.]* MB; nothing was uploaded, tagged, or kept$" <<<"$OUT"; then
+  ok "xcode: --rehearse passes off origin/main with a build not above App Store Connect's"
+else bad "xcode: --rehearse (exit $CODE): $(tail -n 6 <<<"$OUT")"; fi
+[[ $(calls tests) -eq $((X_T + 1)) && $(calls qa) -eq $((X_Q + 1)) && $(calls schema) -eq $((X_S + 1)) && $(calls "xcodebuild archive") -eq $((X_A + 1)) \
+   && $(grep -c -- '-exportArchive' "$FAKE_LOG") -eq $((X_E + 1)) ]] && ok "xcode: --rehearse runs the preflight commands, the tests, the archive, and the export, once each" \
+  || bad "xcode: --rehearse stages (tests $X_T -> $(calls tests), qa $X_Q -> $(calls qa), archive $X_A -> $(calls "xcodebuild archive"))"
+grep -q "^tests --unit-only in $T/shiphome/run-XShip" "$FAKE_LOG" && ok "xcode: the tests run in the scratch copy" || bad "xcode: tests ran elsewhere"
+ARCH=$(grep '^xcodebuild archive' "$FAKE_LOG" | tail -n 1)
+if grep -q -- "^xcodebuild archive -project $T/shiphome/run-XShip\.[^/ ]*/src/XShip.xcodeproj -scheme XShip -configuration Release -destination generic/platform=iOS -archivePath $T/shiphome/run-XShip\.[^/ ]*/XShip.xcarchive -derivedDataPath $T/shiphome/run-XShip\.[^/ ]*/DerivedData -allowProvisioningUpdates -authenticationKeyPath " <<<"$ARCH"; then
+  ok "xcode: xcodebuild archive, Release, generic iOS, archive and DerivedData in the scratch folder, signed in with the key"
+else bad "xcode: archive command: $ARCH"; fi
+grep -q '^ship: build: archived scheme XShip, Release, generic iOS; signed in with the App Store Connect key$' <<<"$OUT" || bad "xcode: archive pass line: $(grep '^ship: build' <<<"$OUT")"
+grep -q '^ship: export: embedded apps and extensions at 2.0.0 (30): PlugIns/Widgets.appex; encryption NO; privacy manifest present$' <<<"$OUT" \
+  && ok "xcode: the export checks the embedded extension (and skips the framework)" || bad "xcode: ipa line: $(grep '^ship: export' <<<"$OUT")"
+grep -q '^ship: preflight: targets that ship: XShip XShipWidgets; version 2.0.0 and build 30 in each; icon: AppIcon.appiconset, 1 1024 image(s) without alpha$' <<<"$OUT" \
+  && ok "xcode: preflight names the targets that ship (the test target is not one) and the icon checked" || bad "xcode: preflight line: $(grep '^ship: preflight' <<<"$OUT")"
+INPUT=$(grep '^xcode-input ' "$FAKE_LOG" | tail -n 1)
+if grep -q ' XShip/App.swift' <<<"$INPUT" && ! grep -q -e 'untracked-from-tests.txt' -e 'built-by-tests' -e 'qa-report.txt' <<<"$INPUT"; then
+  ok "xcode: files the tests and the preflight commands wrote never reach the archive"
+else bad "xcode: the archive saw: $INPUT"; fi
+nothing_left && [[ -z "$(ls -A "$T/shiphome")" ]] && ok "xcode: --rehearse leaves nothing (no .ipa, no scratch folder, no DerivedData of the copy, no lock)" \
+  || bad "xcode: --rehearse left: $(ls -A "$T/shiphome" "$T/dd")"
+[[ -z "$(git -C "$A" ls-remote --tags origin)" && $(uploads) -eq $XU0 ]] && ok "xcode: --rehearse uploads and tags nothing" || bad "xcode: --rehearse uploaded or tagged"
+ASC_KEY_ID="" ASC_ISSUER_ID="" ASC_KEY_PATH="" ship "$A" --rehearse
+[[ $CODE -eq 0 ]] && grep -q '^ship: build: archived .*signed in with the Xcode account$' <<<"$OUT" && ! grep -q -- '-authenticationKeyPath' <<<"$(grep '^xcodebuild archive' "$FAKE_LOG" | tail -n 1)" \
+  && ok "xcode: --rehearse needs no credentials; the archive then uses the Xcode account" || bad "xcode: --rehearse without credentials (exit $CODE): $(tail -n 3 <<<"$OUT")"
+
+# --- tests, archive, and .ipa failures -------------------------------------------------------------------------------
+FAKE_TEST_EXIT=1 fails_before_upload "xcode: failing tests stop the run" tests "the tests failed (scripts/test.sh --unit-only)" --rehearse
+nothing_left && ok "xcode: the tests' DerivedData of the scratch copy is deleted after a failure too" || bad "xcode: DerivedData left: $(ls -A "$T/dd")"
+FAKE_XCB_BREAK=archive-fail fails_before_upload "xcode: a failed archive stops the run" build "xcodebuild archive failed" --rehearse
+grep -q 'Command line invocation' <<<"$OUT" && grep -q -F -- '-authenticationKeyID [redacted]' <<<"$OUT" && ! grep -q -F -e "$ASC_KEY_ID" -e "$ASC_KEY_PATH" <<<"$OUT" \
+  && grep -q 'archive: both sign-ins failed; the key attempt said: .*ARCHIVE FAILED' <<<"$OUT" \
+  && ok "xcode: a failed archive shows xcodebuild's output with the key's values scrubbed, and the key attempt's error" || bad "xcode: archive failure output: $(tail -n 8 <<<"$OUT")"
+A0=$(calls "xcodebuild archive")
+FAKE_XCB_BREAK=archive-key-denied ship "$A" --rehearse
+if [[ $CODE -eq 0 && $(calls "xcodebuild archive") -eq $((A0 + 2)) ]] && ! grep -q -- '-authenticationKeyPath' <<<"$(grep '^xcodebuild archive' "$FAKE_LOG" | tail -n 1)" \
+   && grep -q '^ship: build: archived .*signed in with the Xcode account$' <<<"$OUT"; then
+  ok "xcode: an archive the key cannot sign is tried again with the Xcode account"
+else bad "xcode: archive fallback (exit $CODE): $(tail -n 4 <<<"$OUT")"; fi
+ASC_SIGNING_CONFIG="$T/signing.json" ship "$A" --rehearse
+[[ $CODE -eq 0 ]] && grep -q -- '-authenticationKeyID SIGNKEY99' <<<"$(grep '^xcodebuild archive' "$FAKE_LOG" | tail -n 1)" \
+  && ok "xcode: the archive uses the separate signing key when one is configured" || bad "xcode: archive signing key (exit $CODE)"
+A0=$(calls "xcodebuild archive")
+ASC_SIGNING_CONFIG="$T/signing-broken.json" fails_before_upload "xcode: a broken signing.json stops the archive" build "xcodebuild archive failed" --rehearse
+grep -q "the archive's App Store Connect key could not be loaded" <<<"$OUT" && [[ $(calls "xcodebuild archive") -eq $A0 ]] \
+  && ok "xcode: ... with that reason, before xcodebuild runs" || bad "xcode: broken signing.json: $(tail -n 4 <<<"$OUT")"
+for c in "appex-build|PlugIns/Widgets.appex in the .ipa is 2.0.0 (1), the app is 2.0.0 (30)" \
+         "appex-version|PlugIns/Widgets.appex in the .ipa is 9.9 (30), the app is 2.0.0 (30)" \
+         "ipa-encryption|does not say ITSAppUsesNonExemptEncryption NO" "ipa-privacy|the .ipa's app has no PrivacyInfo.xcprivacy" \
+         "ipa-xctest|the .ipa holds a test bundle (Payload/XShip.app/PlugIns/AppTests.xctest)"; do
+  FAKE_XCB_BREAK=${c%%|*} fails_before_upload "xcode .ipa check: ${c%%|*}" export "${c#*|}" --rehearse
+done
+nothing_left && ok "xcode: no failed run left anything" || bad "xcode: left $(ls -A "$T/shiphome" "$T/dd")"
+
+# --- --no-upload, --upload-only, a full ship, --verify-only -----------------------------------------------------------
+git -C "$A" reset -q --hard "$(git -C "$A" rev-parse origin/main)"
+echo "29 VALID" >"$FAKE_ASC_BUILDS"
+XB=$(git -C "$A" rev-parse HEAD)
+X_Q=$(calls qa); XU0=$(uploads)
+ship "$A" --no-upload
+XKEPT="$T/shiphome/XShip-2.0.0-30"
+if [[ $CODE -eq 0 && -f "$XKEPT/XShip.ipa" && $(uploads) -eq $XU0 && $(calls qa) -eq $((X_Q + 1)) ]] && nothing_left; then
+  ok "xcode: --no-upload runs the preflight commands, keeps one .ipa, uploads nothing"
+else bad "xcode: --no-upload (exit $CODE): $(tail -n 4 <<<"$OUT")"; fi
+XK_SHA=$(python3 "$K/lib/ship.py" sha256 "$XKEPT/XShip.ipa")
+X_Q=$(calls qa); X_T=$(calls tests); X_X=$(calls xcodebuild)
+ship "$A" --upload-only "$XKEPT"
+if [[ $CODE -eq 0 && $(uploads) -eq $((XU0 + 1)) && "$(tail -n 1 "$FAKE_UPLOADS")" == "$XK_SHA" && $(calls qa) -eq $X_Q && $(calls tests) -eq $X_T && $(calls xcodebuild) -eq $X_X ]] \
+   && [[ "$(git -C "$T/xorigin.git" rev-parse refs/tags/v2.0.0 2>/dev/null)" == "$XB" && ! -e "$XKEPT" ]] && nothing_left; then
+  ok "xcode: --upload-only sends the kept .ipa unchanged, runs no preflight command, test, or build, and tags v2.0.0"
+else bad "xcode: --upload-only (exit $CODE, uploads $(uploads)): $(tail -n 4 <<<"$OUT")"; fi
+xchange Versions.xcconfig 's.replace("= 30", "= 31")' "Release 2.0.0 build 31"
+XB31=$(git -C "$A" rev-parse HEAD)
+U0=$(uploads); X_Q=$(calls qa)
+ship "$A"
+if [[ $CODE -eq 0 && $(uploads) -eq $((U0 + 1)) && $(calls qa) -eq $((X_Q + 1)) && "$(git -C "$T/xorigin.git" rev-parse refs/tags/v2.0.0)" == "$XB31" ]] \
+   && grep -q "^ship: report: XShip 2.0.0 (31), commit ${XB31:0:7}, .ipa [0-9.]* MB, uploaded and VALID, tagged v2.0.0$" <<<"$OUT" \
+   && [[ -z "$(ls -A "$T/shiphome")" ]] && nothing_left; then
+  ok "xcode: a full ship runs the preflight commands, builds once, uploads, verifies, tags, and leaves nothing"
+else bad "xcode: full ship (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
+for s in preflight tests build export upload verify tag; do
+  grep -q "^ship: $s: passed" <<<"$OUT" || bad "xcode full ship: no pass line for $s"
+done
+fails_before_upload "xcode: the same build cannot ship twice" preflight "build 31 is not higher than 31"
+xchange Versions.xcconfig 's.replace("= 31", "= 32")' "build 32"
+XB32=$(git -C "$A" rev-parse HEAD)
+FAKE_PROCESSED_STATE=PROCESSING ship "$A"
+[[ $CODE -eq 1 ]] && grep -q 'FAILED at verify: build 32 not VALID' <<<"$OUT" || bad "xcode: verify timeout (exit $CODE): $(tail -n 2 <<<"$OUT")"
+sed -i.bak 's/^32 PROCESSING$/32 VALID/' "$FAKE_ASC_BUILDS"; rm -f "$FAKE_ASC_BUILDS.bak"
+X_Q=$(calls qa); U0=$(uploads)
+ship "$A" --verify-only
+[[ $CODE -eq 0 && $(calls qa) -eq $X_Q && $(uploads) -eq $U0 && "$(git -C "$T/xorigin.git" rev-parse refs/tags/v2.0.0)" == "$XB32" ]] && nothing_left \
+  && ok "xcode: --verify-only finishes the run with no preflight command, test, build, or upload" || bad "xcode: --verify-only (exit $CODE): $(tail -n 3 <<<"$OUT")"
+[[ -z "$(git -C "$A" status --porcelain)" ]] && ok "xcode: the repo itself is never written to" || bad "xcode: the repo changed: $(git -C "$A" status --porcelain)"
+grep -q -F "SIGNKEY99" "$ALL_OUT" && bad "xcode: the signing key id was printed" || ok "xcode: the signing key id is not printed"
 
 # --- credentials never appear in any output -------------------------------------------------------------------------------------
 LEAKS=""

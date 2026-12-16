@@ -4,12 +4,15 @@ Takes the release PR's merge commit to a processed TestFlight build and a
 `v<version>` tag, in one run, with no step by hand. Claude runs it after Joe
 says "ship it". It never submits for review: that stays Joe's click.
 
-**Status: slice 1, Godot backend only, and slice 2's prepare stage.** The
-Swift backend (PlowR, Wockett) is slice 3; until then those apps ship through
-Release Flow as PROCESS.md says. No live run of the prepare stage yet: none of
-its `asc.py` writes has run live (`docs/asc.md`), so each one's first live run
-is a `--prepare-only --step <write>` on a real release, one at a time, with
-its output read before the next.
+**Status: slices 1 to 3: the Godot backend, the prepare stage, and the
+Xcode backend (native Swift apps; PlowR first, Wockett once PlowR has
+shipped this way).** The Xcode backend has run only against fakes so far:
+its first real run is a `--rehearse` of PlowR. Until a Swift app's first
+real ship, PROCESS.md's Release Flow steps still apply to it. No live run of
+the prepare stage yet: none of its `asc.py` writes has run live
+(`docs/asc.md`), so each one's first live run is a
+`--prepare-only --step <write>` on a real release, one at a time, with its
+output read before the next.
 
 ## How to run
 
@@ -260,10 +263,10 @@ unbound variable), the exit trap prints a FAILED line and exits 1.
 | Stage | What it does | Fails when |
 | --- | --- | --- |
 | (setup) | Reads `app.json`'s `ship` section; takes the one ship lock for this Mac (`~/Library/Caches/app-toolkit/ship.lock`); deletes any scratch folder a killed run left | the section is missing, malformed, or has an unknown key; the engine has no backend; another ship is running (a lock whose process is gone is taken over) |
-| preflight | Checks the repo and App Store Connect before anything is built | the tree has uncommitted or untracked files; HEAD is not on `origin/main`; HEAD is not the release PR's merge commit (`bin/release-build-check.sh`, which looks the PR up with `gh`); the version or build is missing, or differs between the source files; `changelog.d/` (when the repo has one) holds anything but `README.md`; the build number is not higher than the highest build `asc.py builds` lists for the bundle id (`--verify-only`: the build number is not listed exactly once, or there is no upload marker for this app, bundle id, version, build, and commit); `asc.py` cannot list builds; the upload credentials or `altool` are missing (not checked with `--no-upload` or `--rehearse`). `--rehearse` skips the `origin/main`, merge-commit, `changelog.d/`, and App Store Connect checks and runs the rest. Godot: the preset's bundle id or team differs from `app.json`; its `min_ios_version` is below `minIOS`; the shop file cannot be read. `--upload-only`: the kept `.ipa` changed, or was built from another commit, version, build, or bundle id |
-| tests | Copies the commit to a scratch folder (`git clone --shared`, nothing written to the repo) and runs `ship.testCommand` there; then resets any tracked file the tests touched and deletes every file they wrote, ignored ones too (`git clean -ffdx`) | the tests fail |
-| build | The engine's backend makes an `.xcarchive` from the scratch copy (Godot below) | any backend check |
-| export | `xcodebuild -exportArchive`, method `app-store-connect`, destination `export` (nothing leaves the Mac), automatic signing with `ship.teamId`. Distribution signing is cloud-managed: the export signs in with the App Store Connect key when one is configured, taking a separate signing key from `~/.config/asc/signing.json` (or `ASC_SIGNING_CONFIG`; same shape as `config.json`) when that file exists, else the everyday key; a key that is configured but cannot be loaded stops the export; if Apple refuses the key (cloud signing needs an Admin key) it tries again with the Xcode account from Xcode's Accounts settings; reads the `.ipa`'s own `Info.plist` | the export fails; it makes no `.ipa` or more than one; the `.ipa`'s bundle id, version, or build is not the source's |
+| preflight | Checks the repo and App Store Connect before anything is built; then, last, a backend's slow checks (Xcode: `ship.xcode.preflight`'s commands, in the scratch copy, only in runs that build: a full ship, `--no-upload`, `--rehearse`) | the tree has uncommitted or untracked files; HEAD is not on `origin/main`; HEAD is not the release PR's merge commit (`bin/release-build-check.sh`, which looks the PR up with `gh`); the version or build is missing, or differs between the source files; `changelog.d/` (when the repo has one) holds anything but `README.md`; the build number is not higher than the highest build `asc.py builds` lists for the bundle id (`--verify-only`: the build number is not listed exactly once, or there is no upload marker for this app, bundle id, version, build, and commit); `asc.py` cannot list builds; the upload credentials or `altool` are missing (not checked with `--no-upload` or `--rehearse`). `--rehearse` skips the `origin/main`, merge-commit, `changelog.d/`, and App Store Connect checks and runs the rest. Godot: the preset's bundle id or team differs from `app.json`; its `min_ios_version` is below `minIOS`; the shop file cannot be read. Xcode: any check in "The Xcode backend" below, or a `ship.xcode.preflight` command fails. `--upload-only`: the kept `.ipa` changed, or was built from another commit, version, build, or bundle id |
+| tests | Copies the commit to a scratch folder (`git clone --shared`, nothing written to the repo) and runs `ship.testCommand` there (a backend's preflight commands may have made the copy already, and it was put back to the commit after them); then resets any tracked file the tests touched and deletes every file they wrote, ignored ones too (`git clean -ffdx`). Xcode: the DerivedData the tests' `xcodebuild` made for the scratch copy is deleted when the run ends, pass or fail | the tests fail |
+| build | The engine's backend makes an `.xcarchive` from the scratch copy (Godot and Xcode below) | any backend check; the archive fails |
+| export | `xcodebuild -exportArchive`, method `app-store-connect`, destination `export` (nothing leaves the Mac), automatic signing with `ship.teamId`. Distribution signing is cloud-managed: the export signs in with the App Store Connect key when one is configured, taking a separate signing key from `~/.config/asc/signing.json` (or `ASC_SIGNING_CONFIG`; same shape as `config.json`) when that file exists, else the everyday key; a key that is configured but cannot be loaded stops the export; if Apple refuses the key (cloud signing needs an Admin key) it tries again with the Xcode account from Xcode's Accounts settings; reads the `.ipa`'s own `Info.plist`; Xcode: also every app and extension inside the app | the export fails; it makes no `.ipa` or more than one; the `.ipa`'s bundle id, version, or build is not the source's. Xcode: an embedded app or extension has another version or build, the app's `Info.plist` does not say `ITSAppUsesNonExemptEncryption` NO, the app has no `PrivacyInfo.xcprivacy`, or a `.xctest` bundle is inside |
 | upload | Checks the `.ipa`'s sha256 against `ship.json`, writes the upload marker, then `xcrun altool --upload-package <ipa> --api-key … --api-issuer … --p8-file-path … --output-format json` | altool fails |
 | verify | Polls `asc.py builds` every 60 s until the build shows `VALID` | the build shows `INVALID` or `FAILED`; or it is not `VALID` after `ship.verifyTimeoutMinutes` (default 60), with the last state seen, the commit, and the `--verify-only` command (on a `--prepare` run: the `--verify-only` command, then the `--prepare-only` command, both in full) |
 | tag | Pushes a lightweight `v<version>` tag on the shipped commit, updates the local copy, and deletes the upload marker | the push fails |
@@ -328,6 +331,104 @@ the preset's `application/version`, a whole number; the preset's
 `application/short_version` must be empty or equal to the version. `GODOT`
 names the Godot binary (default `godot`).
 
+## The Xcode backend (`lib/ship-xcode.sh`)
+
+For a native Swift app whose Xcode project is in the repo (PlowR; Wockett
+later). Everything that is not build-specific (preflight's shared checks,
+tests, export, upload, verify, tag, prepare, report) is the shared code
+above; the backend adds the checks below, the archive, and two hooks.
+
+**Preflight, from the source.** `lib/ship.py` reads `project.pbxproj` (an
+old-style property list) and the `.xcconfig` files its configurations are
+based on itself, never through `xcodebuild`, so every check runs before
+anything is built, and on Linux in CI. A setting is resolved as Xcode
+resolves it: the target's configuration, the target's `.xcconfig`, the
+project's configuration, the project's `.xcconfig`; `$(inherited)` goes one
+level up. A value it cannot resolve for certain (another `$(VARIABLE)`, a
+conditional `KEY[sdk=…]`) stops the run rather than being guessed.
+
+- **Version and build.** `ship.xcode.versionFile` sets `versionKey` and
+  `buildKey` exactly once each; the version is one to three whole numbers
+  (`2.1.0`), the build one whole number. Every target that ships in the app
+  (the app target and every target that is not a test bundle, framework,
+  library, plain bundle, or tool: extensions, widgets, a watch app) resolves
+  both to the same values in every configuration (Debug too), and an
+  `Info.plist` file of such a target that writes `CFBundleShortVersionString`
+  or `CFBundleVersion` holds `$(KEY)` or the same value. App Store Connect
+  refuses an upload whose extensions differ from the app.
+- **Bundle id and team.** The app target's Release `PRODUCT_BUNDLE_IDENTIFIER`
+  is `ship.bundleId`; every other shipped target's is under it
+  (`<bundleId>.…`); every shipped target's Release `DEVELOPMENT_TEAM` is
+  `ship.teamId`.
+- **Export compliance.** `ITSAppUsesNonExemptEncryption` for the app target
+  (Release) is set and NO: the build setting
+  `INFOPLIST_KEY_ITSAppUsesNonExemptEncryption` (read when
+  `GENERATE_INFOPLIST_FILE` is YES) and the `Info.plist` file's key are each
+  NO where present, and at least one is present.
+- **Privacy manifest.** The app target holds exactly one
+  `PrivacyInfo.xcprivacy` (in its synchronized folders, less their
+  membership exceptions, or its resources phase); it can be read, and each
+  required-reason API it lists has a reason.
+- **App Store icon.** The app target's icon set
+  (`ASSETCATALOG_COMPILER_APPICON_NAME`, default `AppIcon`) has a 1024x1024
+  image with no appearance, and that PNG has no alpha channel (dark and
+  tinted variants may be transparent). An Icon Composer `.icon` is noted and
+  not checked.
+- **`ship.xcode.preflight` commands**, last, in the scratch copy of the
+  commit (`{commit}` and `{toolkit}` replaced); one with `ifExists` runs
+  only when that file is in the commit, else a `skipped` line says so. Each
+  one's output goes to the run's log; a failure stops the run with
+  `preflight command failed: <command>`. The copy is then put back to the
+  commit, as after the tests. They run only in runs that build: an
+  `--upload-only` build ran them in its `--no-upload` run, and
+  `--verify-only` and `--prepare-only` build nothing.
+
+**Build.** One `xcodebuild archive`, through `lib/ship.py` (as the export
+is), from the scratch copy at the release commit:
+
+```
+xcodebuild archive -project <copy>/<project> -scheme <scheme> -configuration Release \
+  -destination generic/platform=iOS -archivePath <scratch>/<scheme>.xcarchive \
+  -derivedDataPath <scratch>/DerivedData -allowProvisioningUpdates \
+  -authenticationKeyPath … -authenticationKeyID … -authenticationKeyIssuerID …
+```
+
+(`-workspace` instead of `-project` when `ship.xcode.workspace` is set.) It
+signs in with the App Store Connect key exactly as the export does: the
+signing key in `~/.config/asc/signing.json` when that file exists, else the
+everyday key; a configured key that cannot be loaded stops the archive; if
+the archive fails with the key, it is made again with the Xcode account;
+the key's values never reach the shell script, and the output is scrubbed.
+The flags are the ones `xcodebuild -help` lists in Xcode 27.3. Signing
+settings are the project's own (no `DEVELOPMENT_TEAM` or
+`CODE_SIGN_STYLE` override: preflight checked the team). The archive and
+its DerivedData are in the scratch folder, so nothing is written to the
+repo or to Xcode's Archives folder, and both go with the folder. The build
+line says which sign-in made the archive.
+
+**Hooks.** A backend may define, besides `backend_source`,
+`backend_preflight`, and `backend_build`: `backend_preflight_slow` (end of
+preflight, runs that build only), `backend_check_ipa <ipa>` (after the
+shared `.ipa` checks), and `backend_cleanup` (on every exit; must print
+nothing and never fail). The Godot backend defines none of them.
+
+**From the Godot backend's checks to the Xcode ones.**
+
+| Godot check | Xcode backend |
+| --- | --- |
+| Preset bundle id is `bundleId` | App target's `PRODUCT_BUNDLE_IDENTIFIER` (Release) is `bundleId`; every other shipped target's is under it |
+| Preset team is `teamId` | Every shipped target's `DEVELOPMENT_TEAM` (Release) is `teamId` |
+| Version in `project.godot`, build in the preset, `short_version` empty or equal | Version and build in `versionFile`, the same in every configuration of every shipped target and in any `Info.plist` that writes them |
+| Exported project's `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` match | Covered by the line above (the project is the source); the `.ipa`'s app and every embedded app or extension carry them |
+| `ITSAppUsesNonExemptEncryption` NO in the exported `Info.plist` | NO in the build setting and/or the `Info.plist` file (one must be there); NO in the `.ipa`'s `Info.plist` |
+| Privacy manifest: tracking off, no collected data, the engine's three reasons | One manifest in the app target, readable, a reason for each API it lists; present in the `.ipa`. Tracking and collected data are the app's own to declare (PlowR declares location), and the engine's reasons are Godot's |
+| 1024 icon without alpha | The icon set's 1024 image with no appearance has no alpha |
+| No test files in the `.pck` | No `.xctest` bundle in the `.ipa` (Swift tests are separate bundles, never in the app's files) |
+| `min_ios_version` at least `minIOS`; with the shop on, every deployment target equals it | Does not apply: the floor protected Godot's prebuilt engine and purchase plugin; a native project's deployment target is compiled against, so a call it does not allow fails the build |
+| Purchase plugin built and linked with the shop on, absent with it off; shop file readable | Does not apply: StoreKit is called from the app's own code; there is no plugin to add or leave out |
+| `requiredInProject` (Game Center linked), editor plugins, `prepare` commands | Does not apply: the project links what its code imports; nothing is generated before the archive. `ship.xcode.preflight` is the place for an app's own checks |
+| Godot export made the `.xcodeproj` and `.pck` | The archive is made (`xcodebuild archive` succeeded and the `.xcarchive` exists) |
+
 ## `app.json` keys
 
 All under one `ship` object in `<repo>/.claude/app.json`. The values below
@@ -363,7 +464,7 @@ are made up; each app's real ones live only in its own repo.
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `engine` | yes | `godot` (`xcode` arrives with slice 3) |
+| `engine` | yes | `godot` or `xcode`; only that engine's section (`godot` or `xcode`) may be present |
 | `teamId` | yes | The 10-character Apple team that signs; must match the Godot preset's `application/app_store_team_id` |
 | `bundleId` | yes | The app's bundle id: the preset's, the `.ipa`'s, and the one `asc.py builds` is asked about |
 | `testCommand` | yes | The app's fast test suite, as a command list, run from the repo root of the scratch copy |
@@ -379,20 +480,67 @@ are made up; each app's real ones live only in its own repo.
 | `godot.packForbidden` | no | File names that must not be in the `.pck`, added to GUT's own |
 | `godot.iap` | no | In-app purchases; leave out for an app with none. `shopFile` (JSON with `"enabled"`), `build` (commands, run only with the shop on), `presetOptions` (`key=value` lines added to the preset), `requiredInProject` (linked when on), `marker` (must be absent when off) |
 
+For engine `xcode` (values made up):
+
+```json
+"ship": {
+  "engine": "xcode",
+  "teamId": "ABCDE12345",
+  "bundleId": "com.example.app",
+  "testCommand": ["scripts/test.sh", "--unit-only"],
+  "xcode": {
+    "project": "Example.xcodeproj",
+    "scheme": "Example",
+    "appTarget": "Example",
+    "versionFile": "Versions.xcconfig",
+    "versionKey": "MARKETING_VERSION",
+    "buildKey": "CURRENT_PROJECT_VERSION",
+    "preflight": [
+      {"command": ["{toolkit}/bin/cloudkit-schema-check.sh", ".", "cloudkit/production-schema.ckdb"],
+       "ifExists": "cloudkit/production-schema.ckdb"},
+      ["scripts/qa_prepass.sh", "{commit}"]
+    ]
+  }
+}
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `xcode.project` | no, `project` | The `.xcodeproj`, relative to the repo root; its `project.pbxproj` is what preflight reads |
+| `xcode.workspace` | no | An `.xcworkspace` to archive instead of the project (the checks still read `project`) |
+| `xcode.scheme` | no, `scheme` | The scheme archived |
+| `xcode.appTarget` | no, the scheme | The application target: its bundle id, encryption key, privacy manifest, and icon are checked |
+| `xcode.versionFile` | no, `versionSource` | The `.xcconfig` that holds the version and build |
+| `xcode.versionKey` | no, `MARKETING_VERSION` | The setting that is the version (`CFBundleShortVersionString`) |
+| `xcode.buildKey` | no, `CURRENT_PROJECT_VERSION` | The setting that is the build (`CFBundleVersion`); a whole number, bumped by the release PR |
+| `xcode.preflight` | no | Commands run last in preflight, in the scratch copy, each a list of strings or `{"command": [...], "ifExists": "<path in the repo>"}`; `{commit}` (the full SHA) and `{toolkit}` (the toolkit's folder) are replaced, any other `{word}` is refused |
+
 `lib/app_config.py` accepts the `ship` key; `lib/ship.py config` checks it and
 refuses an unknown key, since a typo would otherwise switch a check off.
 
 ## What each app keeps
 
-A thin `scripts/archive_ios.sh` that calls `bin/ship.sh` with its own root,
-and the `ship` section. The per-app checks and steps the old scripts made are
+A thin wrapper that calls `bin/ship.sh` with its own root (the games:
+`scripts/archive_ios.sh`; a Swift app: `scripts/ship.sh`), and the `ship`
+section. The per-app checks and steps the old scripts made are
 now `app.json` values, so the apps cannot drift apart again.
 
 ## Self-test
 
 `tests/test_ship.sh` (run by `tests/selftest.sh`) runs the whole script on
 Linux with fake `godot`, `xcodebuild`, `xcrun`, `gh`, and `asc.py` on `PATH`,
-fake credentials, and a temp git repo with a bare origin. Each check above
+fake credentials, and a temp git repo with a bare origin. A second fixture
+app is a native Xcode project shaped like PlowR's (an app and a widget
+extension in synchronized folders, a unit-test target, every configuration
+based on `Versions.xcconfig`): each Xcode preflight check has a case that
+breaks it and must stop the run before any preflight command, test, or
+build; failing preflight commands, an `ifExists` command skipped and run,
+a failing test run, a failed archive (with the key's values scrubbed from
+its output), an archive the key cannot sign, a broken `signing.json`, and
+each `.ipa` check stop it too; the `--rehearse`, `--no-upload` then
+`--upload-only`, full ship, and `--verify-only` paths run end to end, and
+no run leaves a scratch folder, a lock, or the test run's DerivedData of the
+copy. Each check above
 has a case that breaks it and must stop the run before the upload; the
 `--no-upload` then `--upload-only` case proves the uploaded bytes are the
 built bytes; the upload marker cases prove `--verify-only` refuses a later

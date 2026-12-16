@@ -10,7 +10,8 @@
 #   backend_build          makes $ARCHIVE (an .xcarchive) from the copy of the
 #                          commit in $SRC, checking what it made on the way
 # Export, upload, verify and tag are the same for every engine and stay in
-# bin/ship.sh, so a Swift backend (slice 3) adds lib/ship-xcode.sh only.
+# bin/ship.sh. A backend may also define optional hooks (lib/ship-xcode.sh
+# has them; this backend needs none).
 #
 # These are the checks the games' scripts/archive_ios.sh, export_ios.sh and
 # check_privacy.sh made (Via Belli's versions), now in one place.
