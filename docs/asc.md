@@ -123,15 +123,20 @@ its own repo. The flow, every time:
    every field in full with a Copy button (so the same sheet works for
    entry by hand), the plan's status per item, the image file and Apple's
    image rule, totals against Apple's limits, and the file's sha256. A plan
-   made from another version of the file is refused.
+   made from another version of the file is refused. The banner says how
+   many items are ready and names the incomplete ones; complete items can be
+   written one at a time with `--only` while the incomplete ones wait.
 4. **Joe approves the sheet**, which names the hash.
 5. **Write**: `asc.py achievements <app> --file F --yes --approved-sha256
    <hash> [--only <ID>]`. It refuses, before any request, without the hash
    or when the file's bytes no longer match it, and while any item to be
-   written has fields to confirm. It refuses the whole run, sending nothing,
-   when any item in scope is refused. Otherwise it writes item by item and
+   written has fields to confirm (so a file with incomplete items is written
+   with `--only`, one complete item at a time). It refuses the whole run,
+   sending nothing, when any item in scope is refused. Otherwise it writes item by item and
    stops at the first failure, saying what was written, what of the failing
-   item was written, and what was not attempted. A second run reports
+   item was written, and what was not attempted. An answer from App Store
+   Connect without the expected id is such a failure: the item may have been
+   created, so run the plan again before retrying. A second run reports
    everything unchanged. `--status-file` gets `changed` or `unchanged`.
 
 Never sent: a delete, an archive or unarchive, a release, or anything that
@@ -141,6 +146,34 @@ submits for review. Images are not uploaded (below).
 plan, read it, then `--only <first ID>` with `--yes`, then the plan again
 (that item should read `UNCHANGED`), then the next item. Record the first
 live run in the table at the top.
+
+First live use, step by step:
+
+1. Run the plan first (no `--yes`). Items already entered by hand in App
+   Store Connect should read `UNCHANGED`; any other status for them means
+   one of the points below is wrong, so stop and fix the tool first.
+2. The first write is one new item, with `--only <ID>`. Then run the plan
+   again: it should read `UNCHANGED`, with its version and text in place.
+
+#### Unproven until the first live run
+
+The test fake mirrors these; none has been checked against Apple:
+
+- The app → `gameCenterDetail` lookup, and its `gameCenterGroup`
+  relationship.
+- The v2 list relationships (`gameCenterAchievementsV2`,
+  `gameCenterLeaderboardsV2`), and whether they include items made by hand
+  and archived items.
+- `archived` and `points` sitting on the item itself.
+- The `versions` and `localizations` paths, and the versions' `state` field.
+  A state this tool does not know, or none, refuses the item.
+- A create carrying an inline version (`${new-version}`). If that is wrong,
+  an item could be created with no version (the write then stops and says
+  so).
+- The localization's relationship name (`version`).
+- Values reading back in the form sent (booleans, dates, durations,
+  `recurrenceRule`). If one does not, every run shows a difference.
+- The shape of Apple's error for a duplicate identifier.
 
 #### The file
 
@@ -256,7 +289,9 @@ achievements):
 What the write does with an item that exists: it compares the file with the
 item and with the text of its one editable version (else its newest
 version). Refused, with the reason, and nothing sent for it: an archived
-item (never unarchived); one with a version in review; on a live item, any
+item (never unarchived); one with a version in review; one with a version
+whose state is missing or not one of Apple's documented
+`GameCenterVersionState` values (fail closed); on a live item, any
 change to its attributes (points because Apple forbids it, the rest because
 this tool does not change them once live), and new text unless the item has
 one editable version beside the live one (Apple's model: new text goes in a

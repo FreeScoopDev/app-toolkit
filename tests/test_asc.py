@@ -1084,6 +1084,75 @@ class GameCenterPlanTests(unittest.TestCase):
         self.assertEqual((code, s3.writes()), (1, []))
         self.assertIn("Apple does not allow changing the points", out)
 
+    def test_unknown_or_missing_version_state_is_refused(self):
+        loc = ACH["localizations"]["en-US"]
+        for states, named in ((("READY_FOR_SALE", "PREPARE_FOR_SUBMISSION"), "READY_FOR_SALE"),
+                              ((None, "PREPARE_FOR_SUBMISSION"), "no state")):
+            with self.subTest(states=states):
+                s = self.state()
+                s.add("achievements", "E1", states=states, locs={"en-US": {**loc, "name": "Old"}},
+                      **{**ach_attrs(ACH), "points": 5})
+                code, out, _ = self.write(gc_file(self.tmp.name, [ACH]), s)
+                self.assertEqual((code, s.writes()), (1, []))
+                self.assertIn(f"REFUSED    com.x.app.first: a version of it is in a state this tool does not know "
+                              f"({named})", out)
+        # An unknown state refuses the item even when nothing differs.
+        s = self.state()
+        s.add("achievements", "E1", states=("SOMETHING_NEW",), locs={"en-US": loc}, **ach_attrs(ACH))
+        code, out, _ = self.write(gc_file(self.tmp.name, [ACH]), s)
+        self.assertEqual((code, s.writes()), (1, []))
+        self.assertIn("(SOMETHING_NEW)", out)
+
+    def test_live_item_attributes_and_text_are_never_changed(self):
+        loc = ACH["localizations"]["en-US"]
+        path = gc_file(self.tmp.name, [ACH])
+        s = self.state()
+        s.add("achievements", "E1", states=("LIVE",), locs={"en-US": loc}, **{**ach_attrs(ACH), "referenceName": "Old"})
+        code, out, _ = self.write(path, s)
+        self.assertEqual((code, s.writes()), (1, []))
+        self.assertIn("REFUSED    com.x.app.first: it is live, and this tool does not change referenceName", out)
+        s = self.state()
+        s.add("achievements", "E1", states=("LIVE",), locs={"en-US": {**loc, "afterEarnedDescription": "Old"}},
+              **ach_attrs(ACH))
+        code, out, _ = self.write(path, s)
+        self.assertEqual((code, s.writes()), (1, []))
+        self.assertIn("REFUSED    com.x.app.first: its text is live", out)
+        # A leaderboard too: a live one with a changed sort order is refused.
+        s = self.state()
+        s.add("leaderboards", "L1", states=("LIVE",), locs={"en-US": {"name": "Best"}},
+              **{**{k: v for k, v in LB.items() if k != "localizations"}, "scoreSortType": "ASC"})
+        lpath = gc_file(self.tmp.name, None, [LB], name="lb.json")
+        code, out, _ = gc_run(["leaderboards", "com.x.app", "--file", lpath, "--yes", "--approved-sha256", HASH_OF(lpath)], s)
+        self.assertEqual((code, s.writes()), (1, []))
+        self.assertIn("this tool does not change scoreSortType", out)
+
+    def test_malformed_answer_on_the_write_path_is_reported(self):
+        for broken in ("create", "version"):
+            with self.subTest(broken=broken):
+                s = self.state()
+                real = s.__call__
+
+                def send(method, url, body, real=real, broken=broken):
+                    answer = real(method, url, body)
+                    if broken == "create" and method == "POST" and url.endswith("/v2/gameCenterAchievements"):
+                        return {"data": {}}
+                    if broken == "version" and method == "GET" and url.split("?")[0].endswith("/versions"):
+                        return {"data": [{"type": "v", "attributes": {"state": "PREPARE_FOR_SUBMISSION"}}]}
+                    return answer
+                status = os.path.join(self.tmp.name, "status")
+                path = gc_file(self.tmp.name, [ACH, ACH2])
+                code, out, err = gc_run(["achievements", "com.x.app", "--file", path, "--yes", "--approved-sha256",
+                                         HASH_OF(path), "--status-file", status], send)
+                self.states.append(s)
+                self.assertEqual(code, 1, err)
+                self.assertIn("Stopped at com.x.app.first: App Store Connect's answer to", err)
+                self.assertIn("The item may have been created: run the plan again before retrying.", err)
+                self.assertIn("Written before it: nothing", err)
+                self.assertIn("com.x.app.first: created the item, then stopped", err)
+                self.assertIn("Not attempted: com.x.app.second", err)
+                self.assertEqual(len(s.writes()), 1)
+                self.assertFalse(os.path.exists(status))
+
     def test_in_review_archived_group_and_disabled_are_refused(self):
         s = self.state()
         s.add("achievements", "E1", states=("WAITING_FOR_REVIEW",), locs={"en-US": ACH["localizations"]["en-US"]},
@@ -1311,7 +1380,9 @@ class GameCenterSheetTests(unittest.TestCase):
         self.assertIn("Upload by hand", page)
         self.assertIn("1024 x 1024 px", page)
         self.assertIn("10 points (Apple allows 1000)", page)
-        self.assertIn("Not ready to approve", page)
+        self.assertIn("1 of 2 item(s) are ready to approve.", page)
+        self.assertIn("Not ready (fields to confirm): com.x.app.best.", page)
+        self.assertIn("one at a time with <code>--only</code>", page)
         self.assertIn("TO CONFIRM", page)
         for external in ("src=", "href=", "http://", "https://", "@import", "url("):
             self.assertNotIn(external, page.replace("&lt;img src=x", ""))
@@ -1338,6 +1409,31 @@ class GameCenterSheetTests(unittest.TestCase):
         code, _, _, err = self.sheet(path, "--plan", plan)
         self.assertEqual(code, 2)
         self.assertIn("another version of the file", err)
+
+    def test_sheet_banner_names_the_incomplete_items(self):
+        todo = {**ACH3, "toConfirm": {"repeatable": "check the form"}}
+        del todo["repeatable"]
+        code, page, _, err = self.sheet(gc_file(self.tmp.name, [ACH, ACH2, todo], [LB]))
+        self.assertEqual(code, 0, err)
+        self.assertIn("3 of 4 item(s) are ready to approve.", page)
+        self.assertIn("Not ready (fields to confirm): com.x.app.third.", page)
+        self.assertIn("Complete items can be written one at a time with <code>--only</code> while the "
+                      "incomplete ones wait.", page)
+        self.assertNotIn("All 4", page)
+        code, page, _, err = self.sheet(gc_file(self.tmp.name, [ACH, ACH2], [LB], name="all.json"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("All 3 item(s) are complete and ready to approve.", page)
+        self.assertNotIn("Not ready", page)
+        self.assertNotIn("--only", page)
+
+    def test_sheet_shows_hidden_as_the_opposite_of_show_before_earned(self):
+        for shown, hidden in ((True, "No"), (False, "Yes")):
+            with self.subTest(showBeforeEarned=shown):
+                code, page, _, err = self.sheet(gc_file(self.tmp.name, [{**ACH, "showBeforeEarned": shown,
+                                                                         "repeatable": not shown}]))
+                self.assertEqual(code, 0, err)
+                self.assertIn(f'<th>Hidden <span class="api">showBeforeEarned</span></th><td class="v">{hidden}</td>'
+                              f'<td><button type="button" data-copy="{hidden}">', page)
 
     def test_sheet_refuses_an_invalid_file(self):
         code, _, _, err = self.sheet(gc_file(self.tmp.name, [{**ACH, "points": 500}]))

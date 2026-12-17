@@ -1122,7 +1122,8 @@ def cmd_game_center_validate(api, args):
         api.say(f"Leaderboards: {len(sections['leaderboards'])}.")
     api.say(f"sha256 {digest}")
     if incomplete:
-        api.say(f"{len(incomplete)} item(s) have fields to confirm; the file cannot be written until they are filled in.")
+        api.say(f"{len(incomplete)} item(s) have fields to confirm and cannot be written until they are filled in; "
+                "complete items can be written one at a time with --only.")
         return 4
     return 0
 
@@ -1153,6 +1154,16 @@ def gc_loc_body(spec, version_id, locale, text):
     return resource(spec["ltype"], {"locale": locale, **text}, {"version": (spec["vtype"], version_id)})
 
 
+def gc_answer_id(answer, what):
+    """The id in an App Store Connect answer ({"data": {"id": ...}} or a resource), or Fail."""
+    data = answer.get("data", answer) if isinstance(answer, dict) else None
+    rid = data.get("id") if isinstance(data, dict) else None
+    if not isinstance(rid, str) or not rid:
+        raise Fail(f"App Store Connect's answer to {what} was not in the expected form (no id). The item may "
+                   "have been created: run the plan again before retrying.", 1)
+    return rid
+
+
 def gc_plan_item(api, spec, item, have, incomplete):
     """One item's plan entry: {"id", "status", "changes", "reason", "actions"}.
     status: create, update, unchanged, refused or incomplete. actions are the writes an
@@ -1180,6 +1191,14 @@ def gc_plan_item(api, spec, item, have, incomplete):
     entry["changes"] += [{"field": k, "old": a.get(k), "new": v} for k, v in attr_diff.items()]
     versions = api.get_all(f"{spec['path']}/{have['id']}/versions", {"limit": 200})["data"]
     states = [attrs(v).get("state") for v in versions]
+    # Fail closed: a state outside the known lists (or none) could hide a live or in-review version.
+    unknown = sorted({"no state" if st is None else str(st) for st in states
+                      if st not in GC_DRAFT + GC_IN_REVIEW + GC_RELEASED})
+    if unknown:
+        entry.update(status="refused", reason=f"a version of it is in a state this tool does not know "
+                     f"({', '.join(unknown)}), so it cannot tell whether the item is live or in review. "
+                     "Check it in App Store Connect")
+        return entry
     drafts = [v for v in versions if attrs(v).get("state") in GC_DRAFT]
     released = [v for v in versions if attrs(v).get("state") in GC_RELEASED]
     # Text is compared with the one editable version, else with the newest version of any state.
@@ -1345,11 +1364,13 @@ def cmd_game_center(api, args, kind):
                 item = item_by_id[vid]
                 made = api.write("POST", spec["path"], gc_create_body(item, spec, detail_id))
                 steps.append("created the item")
-                versions = api.get_all(f"{spec['path']}/{made['data']['id']}/versions", {"limit": 200})["data"]
+                new_id = gc_answer_id(made, "the create")
+                versions = (api.get_all(f"{spec['path']}/{new_id}/versions", {"limit": 200}) or {}).get("data") or []
                 if len(versions) != 1:
                     raise Fail(f"it has {len(versions)} versions where one was expected, so its text was not added.", 1)
+                version_id = gc_answer_id(versions[0], "the versions read")
                 for locale, text in item["localizations"].items():
-                    api.write("POST", spec["lpath"], gc_loc_body(spec, versions[0]["id"], locale, text))
+                    api.write("POST", spec["lpath"], gc_loc_body(spec, version_id, locale, text))
                     steps.append(f"added its {locale} text")
             else:
                 for method, path, body in e["actions"]:
@@ -1476,8 +1497,13 @@ def gc_sheet_html(path, digest, sections, incomplete, plans):
             summary.append(f"{kind} plan: " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
         else:
             summary.append(f"{kind}: no plan supplied (status against App Store Connect not shown)")
-    ready = ("<p class=\"todo\"><strong>Not ready to approve:</strong> " + e(len(incomplete))
-             + " item(s) have fields to confirm.</p>") if incomplete else ""
+    total = sum(len(items) for items in sections.values())
+    if incomplete:
+        ready = (f'<p class="todo"><strong>{e(total - len(incomplete))} of {e(total)} item(s) are ready to '
+                 f'approve.</strong> Not ready (fields to confirm): {e(", ".join(incomplete))}. Complete items '
+                 "can be written one at a time with <code>--only</code> while the incomplete ones wait.</p>")
+    else:
+        ready = f"<p><strong>All {e(total)} item(s) are complete and ready to approve.</strong></p>"
     script = ("document.addEventListener('click',function(ev){var b=ev.target.closest('button[data-copy]');"
               "if(!b)return;var t=b.getAttribute('data-copy');function done(){b.textContent='Copied';"
               "setTimeout(function(){b.textContent='Copy'},1200)}function old(){var a=document.createElement('textarea');"
