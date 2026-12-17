@@ -23,7 +23,7 @@ Which writes have run live (update this list after each first live run):
 | `set-promo-text` | not yet | no |
 | `start-build` | not yet | no |
 | `submit` | not yet | never: submitting is Joe's click |
-| `achievements`, `leaderboards` (without `--yes` they only read: the plan has not run live either) | not yet | no |
+| `achievements`, `leaderboards` | not yet (the plan, which only reads, ran live 2026-12-17) | no |
 
 The read `what-to-test` came later than the 2026-12-09 run and has not run
 live either.
@@ -142,7 +142,7 @@ its own repo. The flow, every time:
 Never sent: a delete, an archive or unarchive, a release, or anything that
 submits for review. Images are not uploaded (below).
 
-**Status: never run live.** The first live use is done one item at a time:
+**Status: the plan has run live (2026-12-17); no write has.** The first live write is done one item at a time:
 plan, read it, then `--only <first ID>` with `--yes`, then the plan again
 (that item should read `UNCHANGED`), then the next item. Record the first
 live run in the table at the top.
@@ -155,24 +155,31 @@ First live use, step by step:
 2. The first write is one new item, with `--only <ID>`. Then run the plan
    again: it should read `UNCHANGED`, with its version and text in place.
 
-#### Unproven until the first live run
+#### Proven by the first live plan (2026-12-17)
+
+A read-only plan for a game whose items had been entered by hand read
+`UNCHANGED` for every achievement and leaderboard, a recurring one included:
+
+- The app → `gameCenterDetail` lookup (an app outside a group).
+- The v2 list relationships, which do include items made by hand.
+- `points` sitting on the item itself.
+- The `versions` and `localizations` paths, and the versions' `state` field.
+- Values reading back in the form the file uses: booleans, formatter, sort
+  type, localization text, and a recurring leaderboard's
+  `recurrenceStartDate` (`YYYY-MM-DDTHH:MM:SSZ`), `recurrenceDuration`
+  (ISO 8601, `PT24H`), and `recurrenceRule` (`FREQ=DAILY;INTERVAL=1` form).
+
+#### Unproven until the first live write
 
 The test fake mirrors these; none has been checked against Apple:
 
-- The app → `gameCenterDetail` lookup, and its `gameCenterGroup`
-  relationship.
-- The v2 list relationships (`gameCenterAchievementsV2`,
-  `gameCenterLeaderboardsV2`), and whether they include items made by hand
-  and archived items.
-- `archived` and `points` sitting on the item itself.
-- The `versions` and `localizations` paths, and the versions' `state` field.
-  A state this tool does not know, or none, refuses the item.
-- A create carrying an inline version (`${new-version}`). If that is wrong,
-  an item could be created with no version (the write then stops and says
-  so).
-- The localization's relationship name (`version`).
-- Values reading back in the form sent (booleans, dates, durations,
-  `recurrenceRule`). If one does not, every run shows a difference.
+- Every write: a create carrying an inline version (`${new-version}`; if
+  that is wrong, an item could be created with no version, and the write
+  then stops and says so), an update, and a localization create with its
+  relationship name (`version`).
+- An app in a Game Center group (`gameCenterGroup` relationship).
+- Whether the lists include archived items, and `archived` on the item.
+- A version state this tool does not know (it refuses the item).
 - The shape of Apple's error for a duplicate identifier.
 
 #### The file
