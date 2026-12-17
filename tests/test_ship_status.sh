@@ -333,7 +333,7 @@ else bad "ship-status platform filter (exit $CODE): $OUT"; fi
 # commit is missing here. It must say to fetch, not FLAG, and exit 3.
 make_repo "$T/st" Stale xcode com.example.stale
 set_build "$T/st" xcode 1.0 10; commit "$T/st" one; git -C "$T/st" tag v1.0; push "$T/st"
-git clone -q "$T/st.git" "$T/st2"
+git clone -q -b main "$T/st.git" "$T/st2"
 set_build "$T/st2" xcode 1.1 11; commit "$T/st2" two; git -C "$T/st2" tag v1.1
 git -C "$T/st2" push -q origin main v1.1 2>/dev/null
 versions com.example.stale "1.1 READY_FOR_DISTRIBUTION" "1.0 REPLACED_WITH_NEW_VERSION"
@@ -362,7 +362,7 @@ else bad "ship-status withheld message (exit $CODE): $OUT"; fi
 # It writes nothing: no repo, no .git (no fetch, no ref, no FETCH_HEAD), nothing
 # in the ship cache. "wn" is a clone that has never fetched (no FETCH_HEAD)
 # while origin has moved on, so a fetch would show in its .git.
-git clone -q "$T/st.git" "$T/wn"; rm -f "$T/wn/.git/FETCH_HEAD"
+git clone -q -b main "$T/st.git" "$T/wn"; rm -f "$T/wn/.git/FETCH_HEAD"
 printf 'later\n' >"$T/st2/later.txt"; commit "$T/st2" later; git -C "$T/st2" push -q origin main 2>/dev/null
 REPOS="clean game f1 f2 f3 f4 xc num plat st wn"
 snap() { (cd "$T" && for r in $REPOS; do find "$r" -type f; done | LC_ALL=C sort | while IFS= read -r f; do
