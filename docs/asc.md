@@ -19,6 +19,7 @@ Which writes have run live (update this list after each first live run):
 | `set-whats-new` | not yet | yes (`--step whats-new`) |
 | `attach-build` | not yet | yes (`--step attach-build`) |
 | `set-what-to-test` | not yet | yes (`--step what-to-test`) |
+| the upload (`bin/ship.sh`'s upload stage, `xcrun altool` with this key; not an `asc.py` command) | not yet | no: a run without `--prepare` is its first live use |
 | `set-promo-text` | not yet | no |
 | `start-build` | not yet | no |
 | `submit` | not yet | never: submitting is Joe's click |
@@ -186,33 +187,12 @@ version (the website allows it); and whether a newly processed build already
 has a What to Test localization (if it has none, `set-what-to-test` needs
 `--locale`, which `bin/ship.sh` passes from `ship.locale`).
 
-## How "Shipping a version" would change
+## How "Shipping a version" uses it
 
-Not yet: `PROCESS.md` is unchanged until each command below has worked once
-on a real release.
-
-**Step 3 (the build).** Today Joe opens the Usage page, clicks Start Build,
-waits for Slack and reads Claude the build number and commit. With the
-script:
-
-1. Joe still glances at Xcode Cloud → Usage (no API for it), or Claude just
-   starts the build and reports a refusal.
-2. Claude runs `asc.py start-build <app> "Release Flow" --yes` right after
-   the release PR merges.
-3. Claude runs `asc.py builds <app>` until the build shows `VALID`, reads the
-   build number and commit from it, and runs `bin/release-build-check.sh`
-   with that commit. Joe no longer relays either value.
-
-**Step 5 (submit).** Today Joe creates the version, adds the build, pastes
-What's New and submits. With the script, after Joe says QA passed and the
-help rows are decided:
-
-1. Claude runs `create-version`, `set-whats-new` (from the Ship Card's What's
-   New), `attach-build --build N`, and `set-what-to-test --build N` (from the
-   Ship Card's What to Test), each shown first without `--yes`.
-2. Joe says "submit build N". Submitting is his decision to ship, the same as
-   merging the release PR.
-3. Claude runs `asc.py submit <app> <version> --build N --yes`. It refuses if
-   the attached build is not N.
-
-Step 4 (QA on a device) does not change.
+PROCESS.md, "Shipping a version", is the release process: after Joe says
+"ship it", `bin/ship.sh --prepare` runs `create-version`, `set-whats-new`,
+`attach-build`, and `set-what-to-test` from the merged Ship Card
+(`docs/ship.md`). `start-build` and `submit` are not part of it: Release
+Flow is started by Joe in App Store Connect when it is used at all, and
+submitting is always Joe's own click. `bin/ship-status.sh` reads `versions`
+and `builds` only.

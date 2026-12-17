@@ -828,6 +828,9 @@ code=0; out=$(CI=1 PATH="$TB:$PATH" TEST_LOCK_DIR="$T/locks" TEST_OUTPUT_DIR="$T
 # fixture app and fakes for godot, xcodebuild, xcrun, gh and asc.py.
 for f in "$K"/lib/*.sh; do bash -n "$f" || bad "bash syntax: $f"; done
 if bash "$K/tests/test_ship.sh"; then :; else bad "tests/test_ship.sh (its FAIL lines are above)"; fi
+# bin/ship-status.sh: every flag, --offline, one app failing, read-only, no
+# credential printed; a fake asc.py and temp repos.
+if bash "$K/tests/test_ship_status.sh"; then :; else bad "tests/test_ship_status.sh (its FAIL lines are above)"; fi
 
 echo
 if [[ $FAILS -gt 0 ]]; then echo "$FAILS check(s) failed"; exit 1; fi

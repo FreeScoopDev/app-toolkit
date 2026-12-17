@@ -1,8 +1,9 @@
 # Starting a new app
 
-From "we're making an app" to the first PR that merges itself. About an hour,
-most of it in parts 1 and 3, which only Joe can do (they need his Apple and
-GitHub sign-ins). Claude does parts 2 and 4.
+From "we're making an app" to the first PR that merges itself, and an app
+that ships like the others. About an hour, most of it in parts 1 and 3,
+which only Joe can do (they need his Apple and GitHub sign-ins). Claude does
+parts 2, 4, and 5.
 
 The Apple steps are written from how Wockett and PlowR were set up, with
 Xcode 26. If a screen doesn't match a step, stop and tell Claude what you see.
@@ -50,9 +51,15 @@ folder is his; see `PROCESS.md` → Git rules.
 
 ## Part 3 — Joe: App Store Connect, Slack and Release Flow
 
-Tests run on GitHub Actions (`tests.yml`, already in the repo), so Xcode
-Cloud has one job here: the Release Flow archive. Both live apps moved their
-tests off Xcode Cloud after its shared 25 hours a month ran out.
+Tests run on GitHub Actions (`tests.yml`, already in the repo), and
+releases are built and uploaded on the Mac by the toolkit's `bin/ship.sh`
+(part 5), so Xcode Cloud has one job here: the Release Flow archive, kept
+as the fallback for when the Mac cannot build (PROCESS.md, "The Xcode Cloud
+fallback"). Both live apps moved their tests off Xcode Cloud after its
+shared 25 hours a month ran out.
+
+The App Store Connect record is needed either way: `bin/ship.sh` asks App
+Store Connect about the app's builds before every ship.
 
 **App record and Slack**
 
@@ -98,5 +105,31 @@ tests off Xcode Cloud after its shared 25 hours a month ran out.
    plain `repo-check.sh .` that the repo matches the standard.
 4. Fills `docs/ci.md` with the first green PR, the throwaway PR, the Release
    Flow settings chosen in part 3, and the date.
+
+## Part 5 — Claude: the ship section and the bump script
+
+A new app ships the way PROCESS.md's "Shipping a version" describes, through
+`bin/ship.sh`, from its first release. Claude, in a PR:
+
+1. Moves the build number into the repo: a `Versions.xcconfig` that sets
+   `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` once each, with every
+   target's configurations based on it (`versionSource` in `app.json`
+   names it). The build number starts at 1, or above the highest build App
+   Store Connect holds if there is one (`asc.py builds <bundle id>`).
+2. Adds `scripts/bump_build.sh`: with no argument it adds 1 to
+   `CURRENT_PROJECT_VERSION`, with a number it sets that number, and it
+   refuses anything but a whole number. The release PR runs it.
+3. Adds the `ship` section to `.claude/app.json` (engine `xcode`; keys and
+   their meaning in the toolkit's `docs/ship.md`; the team ID and bundle ID
+   are already public in the project file) and `scripts/ship.sh`, a thin
+   wrapper that calls `~/.claude/toolkit/bin/ship.sh` with the repo root.
+4. Proves it with `scripts/ship.sh --rehearse` on that PR (every check,
+   the tests, the archive, and the export; nothing uploaded), and writes the
+   result in `docs/ci.md`.
+5. Adds the repo to Claude's `bin/ship-status.sh` list
+   (`~/.config/app-toolkit/ship-status`, outside every repo).
+
+The first real upload and the first App Store Connect writes then follow
+PROCESS.md: one step at a time until `docs/asc.md` records each as run.
 
 From then on the app runs on `PROCESS.md`, like the others.

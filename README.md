@@ -23,13 +23,15 @@ only; nothing private goes in). Checked out at `~/.claude/toolkit`.
 | `bin/repo-check.sh <repo> [--apply]` | Compares the GitHub repo with the standard (public, squash only, auto-merge, secret scanning and push protection on, "Protect main" requiring `requiredChecks`); `--apply` fixes it, except visibility |
 | `bin/new-app.sh <repo> <owner/name> [--local-only]` | Adds `templates/app` to a fresh Xcode project, commits, creates the public repo, applies the standard |
 | `bin/cloudkit-schema-check.sh <repo> [schema.ckdb]` | Lists the fields each CloudKit record type needs for the repo's SwiftData models, with CloudKit Console's count; given a schema exported from the Console, names each missing record type, field or wrong type. Exit 1 when something is missing, 2 when it meets Swift it can't read |
-| `bin/release-build-check.sh <repo> <commit>` | Says whether a Release Flow build's commit is the release PR's merge commit; lists the unlisted commits when it is not |
+| `bin/release-build-check.sh <repo> <commit>` | Says whether a build's commit is the release PR's merge commit; lists the unlisted commits when it is not. `bin/ship.sh`'s preflight runs it on HEAD; by hand it checks an Xcode Cloud Release Flow build |
 | `bin/session-start.sh` | Claude Code SessionStart hook: says when the session's checkout is behind `origin/main` and prints the current `CLAUDE.md`; says when this toolkit checkout is behind. Silent when everything is current |
 | `bin/lint-hook.sh` | Claude Code PostToolUse hook: after Claude edits or writes a `.swift` file, runs SwiftLint on that file from its repo root with the repo's config and hands the violations to Claude. Report only, never `--fix`; silent otherwise |
 | `bin/install-hooks.sh` | Registers both hooks in `~/.claude/settings.json`, once each; run after cloning the toolkit, and again after a pull that adds a hook |
 | `bin/ship.sh <repo> [--prepare \| --no-upload \| --upload-only <folder> \| --verify-only \| --rehearse \| --prepare-only [--step S]]` | Ships a version: preflight, tests, build, export, upload, verify, tag, report, with the per-app values from `app.json`'s `ship` section. One ship at a time on the Mac; scratch builds deleted after every run; `--no-upload` keeps one `.ipa` that a later `--upload-only` sends unchanged; `--verify-only` finishes a build already uploaded; `--rehearse` is the dry run on any clean commit (a release PR branch), with no App Store Connect call, no upload or tag, and nothing kept. `--prepare` (or `--prepare-only` for a build already shipped; `--step` for one write) then creates the App Store version, sets What's New from the release PR's Ship Card, attaches the build, and sets the build's TestFlight What to Test from the card; it never submits. Two backends, chosen by `ship.engine`: Godot (`lib/ship-godot.sh`) and Xcode for native Swift apps (`lib/ship-xcode.sh`: project checks, extra preflight commands such as a QA pre-pass, `xcodebuild archive` signed in with the key). Stages, keys and failures in `docs/ship.md` |
+| `bin/ship-status.sh [--offline] [<repo>...]` | Where each app's releases stand: live version, version in review or being prepared, newest build, newest `v<version>` tag, the repo's build number, and FLAG lines for a live version with no tag, a build newer than any tag, a tag App Store Connect does not list, a repo build number not above App Store Connect's, an unfinished ship, or a kept `--no-upload` build. A tag on a commit the clone has not fetched gets a FETCH line (fetch first), not a FLAG. Reads only (`asc.py versions` and `builds`, git without fetching, the ship cache); `--offline` makes no network call. The repo list comes from the arguments, `SHIP_STATUS_REPOS`, or `~/.config/app-toolkit/ship-status`, never from this repo (`docs/ship.md`) |
 | `bin/asc.py <command>` | App Store Connect API client: reads builds, versions and TestFlight feedback; creates a version, sets What's New, attaches a build, reads and sets a build's TestFlight What to Test, starts an Xcode Cloud build, submits, and upserts Game Center items. Writes need `--yes`; `--dry-run` prints the requests. Setup and limits in `docs/asc.md`. Not yet run live |
 | `bin/scorecard.py [--week YYYY-MM-DD]` | One page a week of downloads, trial starts and subscribers per app, from Apple's daily reports, with a reports-only key. Read-only; `--dry-run` prints the requests. Setup and what each number means in `docs/scorecard.md` |
+| `lib/ship_status.py` | `bin/ship-status.sh` itself (the shell file only starts it) |
 | `lib/ship.py`, `lib/ship-godot.sh`, `lib/ship-xcode.sh` | `bin/ship.sh`'s helpers (config, checks, Xcode project reading, manifest, archive, export and upload with scrubbed output) and its Godot and Xcode backends |
 | `lib/app_config.py <repo>` | Reads `<repo>/.claude/app.json`, prints shell assignments; rejects unknown keys |
 | `templates/app/` | The standard files a new app starts with; `__APP__`-style placeholders |
@@ -37,6 +39,7 @@ only; nothing private goes in). Checked out at `~/.claude/toolkit`.
 | `tests/test_asc.py` | Unit tests for `bin/asc.py` (request building, token signing), no network; run by the self-test |
 | `tests/test_scorecard.py` | Unit tests for `bin/scorecard.py` with invented reports, no network; run by the self-test |
 | `tests/test_ship.sh` | `bin/ship.sh` end to end with fake `godot`, `xcodebuild`, `xcrun`, `gh` and `asc.py`, on a Godot fixture app and a native Xcode fixture app; run by the self-test (`tests/fixtures/` holds a real Godot 4.7 export's privacy manifest) |
+| `tests/test_ship_status.sh` | `bin/ship-status.sh` with a fake `asc.py` and temp repos: every flag, numeric order, iOS rows only, an unfetched clone, `--offline`, one app failing, a withheld message, reads only (`.git` included), no credential printed; run by the self-test |
 | `tests/selftest.sh` | The toolkit's required check: runs every script on Linux, including the cases that must refuse and write nothing |
 
 ## Per-app config: `<repo>/.claude/app.json`
@@ -70,8 +73,10 @@ they are refused): a change touching any of them is major whatever its size or
 branch name. The check reads both this file and the base branch's copy and
 uses the stricter (lower limit, union of paths, test targets named by both). `scripts/critic_verdict.py` counts Swift (`*.swift`) plus
 `criticPaths`, so it is Swift-only: a repo with no Swift relies on `criticPaths`.
-`ship` (optional) holds what `bin/ship.sh` needs: team, bundle id, test
-command, engine and its settings (`docs/ship.md`).
+`ship` holds what `bin/ship.sh` needs: team, bundle id, test command,
+engine and its settings (`docs/ship.md`). An app with one ships through
+`bin/ship.sh`; one without it ships through Xcode Cloud Release Flow until
+it moves (PROCESS.md, "Shipping a version"). A new app gets one (NEW-APP.md).
 The repos are public, so nothing private goes in this file.
 
 ## Each repo's wrappers
