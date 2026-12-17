@@ -23,7 +23,7 @@ Which writes have run live (update this list after each first live run):
 | `set-promo-text` | not yet | no |
 | `start-build` | not yet | no |
 | `submit` | not yet | never: submitting is Joe's click |
-| `achievements`, `leaderboards` | not yet | no |
+| `achievements`, `leaderboards` (without `--yes` they only read: the plan has not run live either) | not yet | no |
 
 The read `what-to-test` came later than the 2026-12-09 run and has not run
 live either.
@@ -86,8 +86,10 @@ nobody should try it against them.
 | `set-what-to-test <app> --build N [--version V] [--locale L] (--text T \| --file F)` | Sets build N's TestFlight What to Test, exactly as given (below) |
 | `start-build <app> <workflow> [--branch main]` | Starts an Xcode Cloud build on the named workflow |
 | `submit <app> <version> --build N` | Adds the version for review and submits it; refuses unless build N is the one attached |
-| `achievements <app> --file F` | Creates or updates Game Center achievements from JSON |
-| `leaderboards <app> --file F` | Creates or updates Game Center leaderboards from JSON |
+| `game-center-validate --file F` | Checks a Game Center definition file; no network |
+| `game-center-sheet --file F [--plan P]... --out O` | Renders the file as an HTML review sheet; no network |
+| `achievements <app> --file F [--only ID] [--plan-out P] [--yes --approved-sha256 H]` | Plans, then creates or updates Game Center achievements (below) |
+| `leaderboards <app> --file F [--only ID] [--plan-out P] [--yes --approved-sha256 H]` | The same for leaderboards |
 
 Rules every command follows:
 
@@ -97,41 +99,187 @@ Rules every command follows:
 - A write prints what it will change and stops (exit 3). Run it again with
   `--yes` to make the change.
 - Exit codes: 0 done, 1 Apple refused or the state is not what the command
-  needs, 2 bad arguments or configuration, 3 stopped for `--yes`.
+  needs, 2 bad arguments or configuration, 3 stopped for `--yes`, 4
+  (`game-center-validate`) valid but with fields to confirm.
 
-### Game Center files
+### Game Center: one file, a review sheet, then the write
 
-Items are matched on `vendorIdentifier` (the full ID, which can never be
-changed). One that is missing is created; one that exists gets only its
-changed attributes and text.
+Each game keeps its achievements and leaderboards in one definition file in
+its own repo. The flow, every time:
+
+1. **Edit the file**, then `asc.py game-center-validate --file F`. No
+   network, no credentials. Exit 0 valid, 2 invalid (every problem listed),
+   4 valid but some fields are still "to confirm".
+2. **Plan**: `asc.py achievements <app> --file F --plan-out A.json` (and
+   `leaderboards ... --plan-out L.json`). This reads App Store Connect and
+   prints, per item, `CREATE`, `UPDATE` (each field that differs, old ->
+   new), `UNCHANGED`, `REFUSED` (with why), `INCOMPLETE`, and `NOT IN FILE`
+   for items App Store Connect holds that the file does not (listed only:
+   never deleted or archived). It sends nothing and stops with exit 3 when
+   there is something to write, 1 when an item is refused or incomplete.
+3. **Review sheet**: `asc.py game-center-sheet --file F --plan A.json
+   --plan L.json --out sheet.html`. A self-contained page (no network,
+   all text escaped): one block per item in App Store Connect's form order,
+   every field in full with a Copy button (so the same sheet works for
+   entry by hand), the plan's status per item, the image file and Apple's
+   image rule, totals against Apple's limits, and the file's sha256. A plan
+   made from another version of the file is refused.
+4. **Joe approves the sheet**, which names the hash.
+5. **Write**: `asc.py achievements <app> --file F --yes --approved-sha256
+   <hash> [--only <ID>]`. It refuses, before any request, without the hash
+   or when the file's bytes no longer match it, and while any item to be
+   written has fields to confirm. It refuses the whole run, sending nothing,
+   when any item in scope is refused. Otherwise it writes item by item and
+   stops at the first failure, saying what was written, what of the failing
+   item was written, and what was not attempted. A second run reports
+   everything unchanged. `--status-file` gets `changed` or `unchanged`.
+
+Never sent: a delete, an archive or unarchive, a release, or anything that
+submits for review. Images are not uploaded (below).
+
+**Status: never run live.** The first live use is done one item at a time:
+plan, read it, then `--only <first ID>` with `--yes`, then the plan again
+(that item should read `UNCHANGED`), then the next item. Record the first
+live run in the table at the top.
+
+#### The file
 
 ```json
-[
-  {
-    "vendorIdentifier": "com.example.game.first_win",
-    "referenceName": "First Win",
-    "points": 10,
-    "showBeforeEarned": true,
-    "repeatable": false,
-    "localizations": {
-      "en-US": {
-        "name": "First Win",
-        "beforeEarnedDescription": "Win a battle.",
-        "afterEarnedDescription": "You won a battle."
+{
+  "format": "asc-game-center/1",
+  "achievements": [
+    {
+      "referenceName": "First Win",
+      "vendorIdentifier": "com.example.game.first_win",
+      "points": 10,
+      "showBeforeEarned": true,
+      "repeatable": false,
+      "localizations": {
+        "en-US": {
+          "name": "First Win",
+          "afterEarnedDescription": "You won a battle.",
+          "beforeEarnedDescription": "Win a battle."
+        }
+      },
+      "image": "art/achievements/first_win.png"
+    }
+  ],
+  "leaderboards": [
+    {
+      "referenceName": "Best Score",
+      "vendorIdentifier": "com.example.game.best",
+      "defaultFormatter": "INTEGER",
+      "submissionType": "BEST_SCORE",
+      "scoreSortType": "DESC",
+      "localizations": {
+        "en-US": {
+          "name": "Best Score",
+          "description": "Your best score.",
+          "formatterSuffixSingular": " point",
+          "formatterSuffix": " points"
+        }
       }
     }
-  }
-]
+  ]
+}
 ```
 
-A leaderboard has `vendorIdentifier`, `referenceName`, `defaultFormatter`
-(`INTEGER`, `ELAPSED_TIME_SECOND`, ...), `scoreSortType` (`ASC` or `DESC`),
-`submissionType` (`BEST_SCORE` or `MOST_RECENT_SCORE`), optionally
-`scoreRangeStart`, `scoreRangeEnd`, `recurrenceStartDate`,
-`recurrenceDuration`, `recurrenceRule` and `visibility`, and `localizations`
-with `name` and optionally `description`, `formatterOverride`,
-`formatterSuffix` and `formatterSuffixSingular`. An unknown key is refused,
-so a typo cannot become a half-made item.
+Keys are Apple's API names, in App Store Connect's form order:
+
+| Achievement | Form label | |
+| --- | --- | --- |
+| `referenceName` | Reference name | required |
+| `vendorIdentifier` | Achievement ID | required; can't be changed later (Apple) |
+| `points` | Points | required; 0 to 100 |
+| `showBeforeEarned` | Hidden (the opposite: `true` is Hidden: No) | required |
+| `repeatable` | Achievable more than once | required |
+| `localizations.<locale>` `name`, `afterEarnedDescription`, `beforeEarnedDescription` | Display name, Earned description, Pre-earned description | all required; at least one locale |
+
+| Leaderboard | Form label | |
+| --- | --- | --- |
+| `referenceName` | Reference name | required |
+| `vendorIdentifier` | Leaderboard ID | required; can't be changed later (Apple) |
+| `defaultFormatter` | Score format | required; `INTEGER`, `ELAPSED_TIME_SECOND`, ... |
+| `submissionType` | Score submission | required; `BEST_SCORE` or `MOST_RECENT_SCORE` |
+| `scoreSortType` | Sort order | required; `DESC` (high to low) or `ASC` |
+| `scoreRangeStart`, `scoreRangeEnd` | Score range | optional; both or neither, two different whole numbers |
+| `recurrenceStartDate`, `recurrenceDuration`, `recurrenceRule` | Start date and time, Duration, Restarts every | recurring leaderboards only, all three; ISO 8601 date-time with zone (`2026-12-17T00:00:00Z`) and duration (`P1D`) |
+| `visibility` | Visibility | optional; `SHOW_FOR_ALL` or `HIDE_FOR_ALL` |
+| `localizations.<locale>` `name`, `description`, `formatterSuffixSingular`, `formatterSuffix`, `formatterOverride` | Display name, Description, Score format suffix (singular, plural), Score format override | `name` required, the rest optional |
+
+Also per item: `image` (optional; a relative path to the image file, shown
+on the sheet), and `toConfirm`, mapping a field the repo does not record
+(an attribute name, or `localizations.<locale>.<field>`) to a note on where
+its value is to come from. A field in `toConfirm` makes the item
+**incomplete**, not invalid: the plan shows what App Store Connect holds for
+it, and nothing is written until the value is filled in and the note
+removed. An optional field left out is not managed: it is never compared or
+sent.
+
+Refused by `game-center-validate` (and by every command that reads the file,
+before any request): unknown keys at any level, a key given twice, a missing
+required field, a wrong type or value, an ID that is not letters, digits,
+dots and underscores or is over 100 characters, the same ID twice anywhere
+in the file, points over 100 or below 0, more than 1000 points or 100
+achievements in the file, a half-given score range or recurrence, and text
+that is not plain: empty, leading or trailing white space (a suffix may
+start with a space, as `" points"`), line breaks, control or invisible
+characters, HTML, HTML entities, backticks, Markdown emphasis or links. The
+older bare-list file (one kind, used with `achievements`/`leaderboards`
+only) is still read.
+
+#### Apple's rules, and where they come from
+
+Checked on 2026-12-16 against Apple's App Store Connect API documentation
+(`GameCenterAchievementV2CreateRequest`, `...UpdateRequest`,
+`GameCenterAchievementLocalizationV2CreateRequest`, the leaderboard
+equivalents, `GameCenterVersionState`, `GameCenterLeaderboardFormatter`,
+`GameCenterAchievementImageV2CreateRequest`) and App Store Connect Help
+(the Achievements and Leaderboards reference pages, and Configure
+achievements):
+
+- An Achievement ID or Leaderboard ID is at most 100 characters and can't be
+  edited later. Apple calls it "alphanumeric"; the dots and underscores
+  allowed here are this toolkit's rule, matching the IDs games use.
+- At most 100 points per achievement, 1000 in all, and up to 100
+  achievements per app. The plan adds the achievements that are only in App
+  Store Connect (not archived) to both totals.
+- Once an achievement is available to players its point value can't be
+  changed (and it can't be deleted).
+- A score range is two 64-bit signed integers that must differ; adding or
+  narrowing one deletes the scores outside it, for good.
+- **Not documented by Apple, so not checked:** any length limit on reference
+  names, display names, descriptions, or suffixes; a minimum point value;
+  the format of `recurrenceRule`. If Apple refuses a value, the run stops
+  with Apple's own error.
+
+What the write does with an item that exists: it compares the file with the
+item and with the text of its one editable version (else its newest
+version). Refused, with the reason, and nothing sent for it: an archived
+item (never unarchived); one with a version in review; on a live item, any
+change to its attributes (points because Apple forbids it, the rest because
+this tool does not change them once live), and new text unless the item has
+one editable version beside the live one (Apple's model: new text goes in a
+new version, which this tool does not make).
+
+#### Images: by hand
+
+Apple's documentation shows an image upload for achievements and
+leaderboards (`GameCenterAchievementImageV2CreateRequest` with `fileName`
+and `fileSize`, answered with `uploadOperations`, the same reserve, upload,
+and commit pattern as other App Store Connect assets), but `asc.py` has no
+tested asset-upload code to reuse, so images stay manual. For each
+achievement (required) and leaderboard (optional): App Store Connect →
+the app → Game Center → the item → its localization → Image → choose the
+file the sheet names → Save. Apple's rule: 1024 x 1024 px, `.png`, `.jpg`,
+or `.jpeg`, RGB, at least 72 ppi.
+
+#### Putting items live: by hand
+
+New items go live only when attached to an app version and approved. The
+API's v1 "release" resources are deprecated and this tool sends nothing of
+the kind: attach new items to the version in App Store Connect (the
+version's Game Center section) before Joe submits it.
 
 ### TestFlight What to Test
 
@@ -166,21 +314,15 @@ Apple's API documentation pages on 2026-12-16.
 
 - **Xcode Cloud hours left.** Apple's API has no usage endpoint. The Usage
   page in App Store Connect is still the only place to see it.
-- **Game Center images.** An achievement needs an image before it can go
-  live; uploading one is a separate multi-step upload that is not built.
-- **Putting Game Center items live.** Apple deprecated the v1 "release"
-  endpoints and its documentation does not say what replaces them for the v2
-  items this script creates. Joe submits new items in App Store Connect.
-- **Any change to a Game Center item that is already live.** New text needs
-  a new version of the item, a flow the documentation does not show end to
-  end, so the command sends nothing for that item, says "Skipped" with what
-  it did not change, and exits 1.
+- **Game Center images, putting items live, and any change to a live item
+  that Apple's model needs a new item version for.** See "Game Center" above.
 - **Apps in a Game Center group.** Refused; the items belong to the group.
 
 Unproven until a first live run, because Apple's documentation leaves them
 open: the inline `${new-version}` id used when creating a Game Center item
 (the schema requires a version to be created with the item and shows no
-example); whether an App Manager team key may start an Xcode Cloud build and
+example); whether App Store Connect hands a score range back as a number,
+as documented, or as text (both compare equal here); whether an App Manager team key may start an Xcode Cloud build and
 read TestFlight feedback (Apple's role table covers the website, not the
 API); whether promotional text can be changed through the API on a live
 version (the website allows it); and whether a newly processed build already
