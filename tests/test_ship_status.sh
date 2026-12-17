@@ -296,13 +296,85 @@ CODE=0; OUT=$("$STATUS" 2>&1) || CODE=$?
 CODE=0; OUT=$("$STATUS" --bogus 2>&1) || CODE=$?
 [[ $CODE -eq 2 ]] && ok "ship-status refuses an unknown option" || bad "ship-status unknown option (exit $CODE)"
 
-# It writes nothing: no repo changed, nothing in the ship cache.
-before=$(cd "$T" && find clean game f1 f2 f3 f4 xc -path '*/.git' -prune -o -type f -print | sort | xargs cat | cksum)
-run "$T/clean" "$T/game" "$T/f1" "$T/f2" "$T/f3" "$T/f4" "$T/xc"
-after=$(cd "$T" && find clean game f1 f2 f3 f4 xc -path '*/.git' -prune -o -type f -print | sort | xargs cat | cksum)
-st=$(for r in clean game f1 f2 f3 f4 xc; do git -C "$T/$r" status --porcelain; done)
-[[ "$before" == "$after" && -z "$st" && -z "$(ls -A "$SHIP_HOME")" ]] && ok "ship-status changes no repo and writes nothing to the ship cache" \
-  || bad "ship-status wrote something"
+# --- Versions and builds compare as numbers, not text ----------------------------------------
+# v1.22 is newer than v1.9.0, and build 10 is higher than build 9: compared as
+# text both would come out the other way round.
+make_repo "$T/num" Numbers xcode com.example.numbers
+set_build "$T/num" xcode 1.9.0 9; commit "$T/num" one; git -C "$T/num" tag v1.9.0
+set_build "$T/num" xcode 1.22 10; commit "$T/num" two; git -C "$T/num" tag v1.22; push "$T/num"
+versions com.example.numbers "1.22 READY_FOR_DISTRIBUTION" "1.9.0 REPLACED_WITH_NEW_VERSION"
+builds com.example.numbers "9 VALID" "10 VALID"
+run "$T/num"
+if [[ $CODE -eq 0 ]] && ! grep -q 'FLAG\|ERROR' <<<"$OUT" \
+   && grep -q '^  highest build: 10$' <<<"$OUT" \
+   && grep -q '^  newest tag: v1.22 on ' <<<"$OUT" \
+   && grep -q '^  note: build 10 is the one v1.22 shipped' <<<"$OUT"; then
+  ok "ship-status compares versions (1.22 above 1.9.0) and builds (10 above 9) as numbers"
+else bad "ship-status numeric order (exit $CODE): $OUT"; fi
+
+# --- Only iOS versions count: a macOS version in the table is not the live one ---------------
+make_repo "$T/plat" Platforms xcode com.example.plat
+set_build "$T/plat" xcode 2.0 20; commit "$T/plat" one; git -C "$T/plat" tag v2.0; push "$T/plat"
+f="$T/asc/com.example.plat.versions"
+printf 'VERSION  PLATFORM  STATE  RELEASE  CREATED\n' >"$f"
+printf '9.9  MAC_OS  READY_FOR_DISTRIBUTION  MANUAL  2026-12-02T00:00:00Z\n' >>"$f"
+printf '9.8  TV_OS  PREPARE_FOR_SUBMISSION  MANUAL  2026-12-02T00:00:00Z\n' >>"$f"
+printf '2.0  IOS  READY_FOR_DISTRIBUTION  MANUAL  2026-12-01T00:00:00Z\n' >>"$f"
+builds com.example.plat "20 VALID"
+run "$T/plat"
+if [[ $CODE -eq 0 ]] && grep -q '^  live: 2.0 (READY_FOR_DISTRIBUTION)$' <<<"$OUT" \
+   && grep -q '^  in review or being prepared: none$' <<<"$OUT" && ! grep -q '9\.[89]' <<<"$OUT"; then
+  ok "ship-status reads only the iOS rows of asc.py versions"
+else bad "ship-status platform filter (exit $CODE): $OUT"; fi
+
+# --- A clone that has not fetched a tag pushed from elsewhere: no false FLAG -------------------
+# Tags come from origin, a tag's build number from the local clone. Another
+# clone ships 1.1 (11) and pushes v1.1; this clone has not fetched, so the
+# commit is missing here. It must say to fetch, not FLAG, and exit 3.
+make_repo "$T/st" Stale xcode com.example.stale
+set_build "$T/st" xcode 1.0 10; commit "$T/st" one; git -C "$T/st" tag v1.0; push "$T/st"
+git clone -q "$T/st.git" "$T/st2"
+set_build "$T/st2" xcode 1.1 11; commit "$T/st2" two; git -C "$T/st2" tag v1.1
+git -C "$T/st2" push -q origin main v1.1 2>/dev/null
+versions com.example.stale "1.1 READY_FOR_DISTRIBUTION" "1.0 REPLACED_WITH_NEW_VERSION"
+builds com.example.stale "11 VALID" "10 VALID"
+run "$T/st"
+if [[ $CODE -eq 3 ]] && ! grep -q 'FLAG\|ERROR' <<<"$OUT" \
+   && grep -q '^  FETCH: v1.1 is on a commit this clone does not have: fetch first' <<<"$OUT" \
+   && grep -q '^  repo build number: not checked (this clone is behind' <<<"$OUT" \
+   && grep -q '^ship-status: nothing flagged; 1 app(s) need a fetch' <<<"$OUT" \
+   && [[ -z "$(git -C "$T/st" rev-parse -q --verify v1.1 2>/dev/null)" ]]; then
+  ok "ship-status on an unfetched clone says to fetch, flags nothing, exits 3, and fetches nothing"
+else bad "ship-status unfetched clone (exit $CODE): $OUT"; fi
+git -C "$T/st" fetch -q origin --tags 2>/dev/null; git -C "$T/st" fetch -q origin 2>/dev/null
+run "$T/st"
+if [[ $CODE -eq 0 ]] && ! grep -q 'FLAG\|FETCH' <<<"$OUT" && grep -q '^  note: build 11 is the one v1.1 shipped' <<<"$OUT"; then
+  ok "ship-status after the fetch checks everything and flags nothing"
+else bad "ship-status fetched clone (exit $CODE): $OUT"; fi
+
+# --- The key cannot be loaded: asc.py's message is withheld, not printed unscrubbed -----------
+CODE=0; OUT=$(ASC_KEY_PATH="$T/keys/missing.p8" "$STATUS" "$T/broken" 2>&1) || CODE=$?
+if [[ $CODE -eq 1 ]] && grep -q '^  ERROR: asc.py versions failed (exit 1): (its message is withheld: the App Store Connect key could not be loaded' <<<"$OUT" \
+   && ! grep -q 'HTTP 401\|FAKEKEYID4242\|fake-issuer' <<<"$OUT"; then
+  ok "ship-status withholds asc.py's message when the key cannot be loaded to scrub it"
+else bad "ship-status withheld message (exit $CODE): $OUT"; fi
+
+# It writes nothing: no repo, no .git (no fetch, no ref, no FETCH_HEAD), nothing
+# in the ship cache. "wn" is a clone that has never fetched (no FETCH_HEAD)
+# while origin has moved on, so a fetch would show in its .git.
+git clone -q "$T/st.git" "$T/wn"; rm -f "$T/wn/.git/FETCH_HEAD"
+printf 'later\n' >"$T/st2/later.txt"; commit "$T/st2" later; git -C "$T/st2" push -q origin main 2>/dev/null
+REPOS="clean game f1 f2 f3 f4 xc num plat st wn"
+snap() { (cd "$T" && for r in $REPOS; do find "$r" -type f; done | LC_ALL=C sort | while IFS= read -r f; do
+  printf '%s ' "$f"; cksum <"$f"; done; for r in $REPOS; do git -C "$T/$r" for-each-ref; done); }
+before=$(snap)
+run "$T/clean" "$T/game" "$T/f1" "$T/f2" "$T/f3" "$T/f4" "$T/xc" "$T/num" "$T/plat" "$T/st" "$T/wn"
+run --offline "$T/clean" "$T/st" "$T/wn"
+after=$(snap)
+st=$(for r in $REPOS; do git -C "$T/$r" status --porcelain; done)
+[[ "$before" == "$after" && -z "$st" && ! -e "$T/wn/.git/FETCH_HEAD" && -z "$(ls -A "$SHIP_HOME")" ]] \
+  && ok "ship-status changes no repo file, nothing in .git (refs, FETCH_HEAD), and writes nothing to the ship cache" \
+  || bad "ship-status wrote something: $(diff <(echo "$before") <(echo "$after") | head -n 5)"
 
 if [[ $FAILS -gt 0 ]]; then echo "test_ship_status: $FAILS check(s) failed"; exit 1; fi
 echo "test_ship_status: all checks passed"

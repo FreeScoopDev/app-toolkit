@@ -17,6 +17,12 @@ output read before the next: the upload as a run without `--prepare`, then
 each write as `--prepare-only --step <write>`. An app with no `ship` section
 still ships through Xcode Cloud Release Flow (PROCESS.md says how).
 
+**Known shortfalls, accepted.** `bin/ship-status.sh` cannot read Notion: it
+prints a `CHECK` reminder for each live version, and Claude checks that
+version's Releases row in Notion itself. The Xcode Cloud fallback for a
+Swift app on `ship.sh` (PROCESS.md, "The Xcode Cloud fallback") is written
+down but has never been exercised.
+
 ## How to run
 
 From a clean worktree of the app at the release PR's merge commit (never
@@ -571,12 +577,19 @@ or `HEAD`; nothing is fetched). Then a `FLAG:` line for each of:
 | `unfinished ship: the upload marker ... is left` | An upload was never tagged: `--verify-only` from a worktree at the commit it names |
 | `kept --no-upload build <folder>` | A kept `.ipa`: upload it with `--upload-only`, or delete the folder |
 
+Tags are read from origin, but the build number a tag shipped is read from
+the tag's commit in the local clone. When origin has a `v<version>` tag on a
+commit the clone does not have (another clone shipped and this one has not
+fetched), that is not a FLAG: a `FETCH:` line names the tag and the
+`git fetch` to run, and the checks that need that commit (`build N is newer
+than any tag` and the repo build number checks) are skipped for the app
+until then. ship-status never fetches.
+
 Apps without a `ship` section get only the checks that do not need the
 build number in the repo. Each block ends with a `CHECK:` line for the live
-version: its Notion Releases row should be `Published`. A shell script
-cannot read Notion, so this is a reminder: Claude checks the row in Notion
-(the session-start report, which reads Notion, lists the open Releases
-rows).
+version: its Notion Releases row should be `Published`. ship-status cannot
+read Notion, so this is a reminder: Claude checks that version's Releases
+row in Notion itself.
 
 It reads App Store Connect only with `asc.py versions` and `asc.py builds`
 (any other command is refused before it runs), tags with
@@ -587,7 +600,9 @@ that fails (no `app.json`, `asc.py` refused, not a git repo) gets an
 `ERROR:` line in its block and the others still print; `asc.py`'s message
 is scrubbed of the key's values, or withheld if the key cannot be loaded to
 scrub it. Exit 0 when nothing is flagged, 1 for any `FLAG` or `ERROR`, 2 for
-a usage error or no repos.
+a usage error or no repos, and 3 when nothing is flagged but some app has a
+`FETCH` line (its skipped checks have not run, so this is not a clean 0; a
+`FLAG` or `ERROR` anywhere still makes it 1).
 
 **Which repos.** The toolkit is public, so the list is not in it: the
 arguments; else `SHIP_STATUS_REPOS` (paths separated by `:`); else the file
@@ -600,9 +615,11 @@ bundle id after the path in the file.
 **Not in the session-start hook.** `bin/session-start.sh` runs at every
 session start in every project and must never wait on the network; this
 makes two App Store Connect reads per app (`builds` also asks Xcode Cloud
-for commits), and its time has never been measured live. So Claude runs it at
-the start of release work on an app (PROCESS.md, "Shipping a version") and
-when checking whether a version went live; `--offline` is the quick look.
+for commits), and its time has never been measured live. It is not part of
+session start in any form. Claude runs it at the start of any release work
+on an app and again before each release PR (PROCESS.md, "Shipping a
+version"), and when checking whether a version went live; `--offline` is the
+quick look.
 
 ## Self-test
 
@@ -662,9 +679,14 @@ early-exit check.
 `tests/test_ship_status.sh` (also run by `tests/selftest.sh`) runs
 `bin/ship-status.sh` against a fake `asc.py` that logs every call and temp
 repos with bare origins: a clean Xcode app and a clean Godot app flag
-nothing; each FLAG has a case that raises it; an Xcode Cloud app's tags
+nothing; each FLAG has a case that raises it; versions and builds compare
+as numbers (v1.22 above v1.9.0, build 10 above 9); only the iOS rows of
+`asc.py versions` count; a clone that has not fetched a tag another clone
+pushed gets a `FETCH` line, no FLAG, and exit 3, and flags nothing once
+fetched; `asc.py`'s message is withheld when the key cannot be loaded; an Xcode Cloud app's tags
 are tied to builds by commit; `--offline` makes no `asc.py` call and still
 checks git and the ship cache; an app whose `asc.py` fails and a folder with
 no `app.json` print `ERROR` lines while the next app still prints; no
 credential value appears; every `asc.py` write is refused before it runs;
-and no repo or ship-cache file changes.
+and no repo file, nothing under `.git` (refs, `FETCH_HEAD`, checked on a
+clone whose origin has moved on), and no ship-cache file changes.

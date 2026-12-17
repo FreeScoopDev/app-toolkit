@@ -25,7 +25,12 @@ the App Store Connect app (bundle id, Apple ID, or exact name) for an app
 whose app.json has no ship section. The list lives outside the toolkit
 because the toolkit is public.
 
+A tag whose commit is not in the local clone (pushed from elsewhere, not
+fetched yet) is not a FLAG: a FETCH line says to fetch first, and the checks
+that need that commit are skipped. Nothing here fetches.
+
 Exit 0: nothing flagged. 1: at least one FLAG or ERROR. 2: usage, or no repos.
+3: nothing flagged, but at least one app's checks were skipped until a fetch.
 
 For the self-test: SHIP_STATUS_ASC names the asc.py to run (default the
 toolkit's bin/asc.py).
@@ -199,6 +204,11 @@ def build_source(cfg, ship):
     raise AppError("app.json ship.engine is neither xcode nor godot")
 
 
+def has_commit(repo, sha):
+    """True when the commit is in the local clone (read only)."""
+    return git(repo, "cat-file", "-e", f"{sha}^{{commit}}", check=False) is not None
+
+
 def build_at(repo, source, ref):
     """The build number the file holds at ref, or None."""
     if source is None:
@@ -283,16 +293,16 @@ def cache_checks(app, repo):
 # --- one app ---------------------------------------------------------------------------
 
 def app_block(entry, offline):
-    """Prints one app's block; returns the number of FLAG and ERROR lines."""
+    """Prints one app's block; returns (FLAG and ERROR lines, FETCH lines)."""
     repo_arg, asc_app = entry
     repo = Path(repo_arg).expanduser()
-    out, flags, errors = [], [], []
+    out, flags, errors, fetch = [], [], [], []
     try:
         cfg, ship = read_config(repo)
     except AppError as e:
         print(f"== {repo} ==")
         print(f"  ERROR: {e}")
-        return 1
+        return 1, 0
     app = cfg["app"]
     print(f"== {app} ({repo}) ==")
     try:
@@ -302,7 +312,7 @@ def app_block(entry, offline):
         cached = cache_checks(app, repo)
         for f in cached:
             print(f"  FLAG: {f}")
-        return 1 + len(cached)
+        return 1 + len(cached), 0
     asc_app = asc_app or (ship or {}).get("bundleId") or app
     engine = (ship or {}).get("engine")
     out.append("  release path: " + (f"ship.sh ({engine})" if ship else
@@ -354,6 +364,16 @@ def app_block(entry, offline):
     else:
         out.append(f"  newest tag: none ({where})")
 
+    # Tags come from origin, but a tag's build number is read from the local
+    # clone: a tag pushed from elsewhere and not fetched yet would raise false
+    # FLAGs. Such tags skip every check that needs their commit.
+    missing = sorted((t for t in tags if not has_commit(repo, tags[t])), key=lambda t: vt(t[1:]))
+    if missing:
+        fetch.append(f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} on "
+                     f"{'a commit' if len(missing) == 1 else 'commits'} this clone does not have: fetch first "
+                     f"(git -C {repo} fetch origin --tags) and run ship-status again. Skipped until then: "
+                     "\"build newer than any tag\" and the repo build number checks")
+
     def tag_build(tag):
         """The build a tag shipped: the repo's build number at its commit,
         and the build App Store Connect ties to its commit (Xcode Cloud
@@ -372,7 +392,7 @@ def app_block(entry, offline):
             if t[1:] not in listed:
                 flags.append(f"tag {t} names a version App Store Connect does not list (normal only between "
                              "an upload and --prepare's create-version; otherwise a wrong tag)")
-    if builds:
+    if builds and not missing:
         if not tags:
             flags.append(f"build {highest} is newer than any tag: the repo has no v<version> tag at all")
         else:
@@ -388,6 +408,8 @@ def app_block(entry, offline):
     # The repo's build number.
     if source is None:
         out.append("  repo build number: not kept in the repo (Xcode Cloud numbers the builds)")
+    elif missing:
+        out.append("  repo build number: not checked (this clone is behind origin's tags; see FETCH)")
     else:
         ref = "origin/main" if git(repo, "rev-parse", "--verify", "--quiet", "origin/main^{commit}",
                                    check=False) else "HEAD"
@@ -418,12 +440,14 @@ def app_block(entry, offline):
         print(f"  ERROR: {e}")
     for f in flags:
         print(f"  FLAG: {f}")
+    for f in fetch:
+        print(f"  FETCH: {f}")
     if live:
         print(f"  CHECK: the Notion Releases row for {app} {live[0]} should be Published "
               "(a script cannot read Notion)")
     elif offline:
         print("  CHECK: live version not read (--offline); the Notion Releases rows are not checked here either")
-    return len(flags) + len(errors)
+    return len(flags) + len(errors), len(fetch)
 
 
 # --- main ------------------------------------------------------------------------------
@@ -472,17 +496,20 @@ def main(argv):
               "local ones")
     else:
         print("ship-status: App Store Connect read with asc.py versions and builds (read only); tags from origin")
-    problems = 0
+    problems = stale = 0
     for entry in entries:
         print()
         try:
-            problems += app_block(entry, offline)
+            p, f = app_block(entry, offline)
+            problems += p
+            stale += f
         except Exception as e:  # one app's surprise must not stop the others
             print(f"  ERROR: {e.__class__.__name__}: {e}")
             problems += 1
     print()
-    print(f"ship-status: {problems} flag(s) or error(s)" if problems else "ship-status: nothing flagged")
-    return 1 if problems else 0
+    note = f"; {stale} app(s) need a fetch before every check can run (FETCH)" if stale else ""
+    print((f"ship-status: {problems} flag(s) or error(s)" if problems else "ship-status: nothing flagged") + note)
+    return 1 if problems else (3 if stale else 0)
 
 
 if __name__ == "__main__":
