@@ -18,16 +18,21 @@ Python 3 standard library only. The token is signed by the `openssl` command
 (ES256), so there is nothing to install. docs/asc.md has the setup steps.
 
 Exit codes: 0 done, 1 App Store Connect refused or the state is not what the
-command needs, 2 bad arguments or configuration, 3 a write stopped for --yes.
+command needs, 2 bad arguments or configuration, 3 a write stopped for --yes,
+4 (game-center-validate only) the file is valid but has fields still to confirm.
 """
 import argparse
 import base64
+import hashlib
+import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -793,90 +798,348 @@ def cmd_start_build(api, args):
 
 
 # --- Game Center -----------------------------------------------------------
+# One definition file per game holds its achievements and leaderboards
+# (docs/asc.md, "Game Center"). `game-center-validate` checks it with no
+# network, `game-center-sheet` renders it for Joe to approve, and
+# `achievements` / `leaderboards` compare it with App Store Connect (a plan)
+# and, with --yes and the approved file's hash, create or update the items.
+#
+# Apple's API shapes (App Store Connect API documentation, checked 2026-12-16):
+# GameCenterAchievementV2CreateRequest / UpdateRequest, GameCenterAchievementLocalizationV2*,
+# GameCenterLeaderboardV2*, GameCenterLeaderboardLocalizationV2*, GameCenterVersionState,
+# GameCenterLeaderboardFormatter. Limits (App Store Connect Help, "Achievements" and
+# "Leaderboards" reference pages, and "Configure achievements"): an ID is at most 100
+# characters and can't be edited later; at most 100 points per achievement and 1000 in
+# all; up to 100 achievements per app; a score range is two different 64-bit signed
+# integers; an achievement's point value can't change once it is available to players.
+# Apple documents no length limit for names or descriptions, so none is checked here.
+
+GC_FORMAT = "asc-game-center/1"
+GC_PLAN_FORMAT = "asc-game-center-plan/1"
+GC_ID_MAX = 100
+GC_POINTS_MAX = 100
+GC_POINTS_TOTAL = 1000
+GC_ACHIEVEMENTS_MAX = 100
+GC_SCORE_MIN, GC_SCORE_MAX = -(2 ** 63), 2 ** 63 - 1
+GC_ID_RE = re.compile(r"[A-Za-z0-9._]+")  # this toolkit's rule: Apple says only "alphanumeric", 100 characters
+GC_LOCALE_RE = re.compile(r"[a-z]{2,3}(-[A-Za-z0-9]{2,8})*")
+GC_DATE_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})")
+GC_DURATION_RE = re.compile(r"P(?=\d|T\d)(\d+Y)?(\d+M)?(\d+W)?(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+S)?)?")
+GC_IMAGE_RE = re.compile(r"[^/].*\.(png|jpg|jpeg)", re.IGNORECASE)
+GC_RELEASED = ("ACCEPTED", "PENDING_RELEASE", "LIVE", "REPLACED_WITH_NEW_VERSION")
+GC_IN_REVIEW = ("READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW")
+GC_DRAFT = ("PREPARE_FOR_SUBMISSION", "REJECTED", "DEVELOPER_REJECTED")
+GC_IMAGE_RULE = "1024 x 1024 px, .png, .jpg or .jpeg, RGB, at least 72 ppi"
+# Text App Store Connect would show as typed: markup, entities, control characters.
+GC_NOT_PLAIN = (
+    (re.compile(r"<[A-Za-z/!?]"), "HTML"),
+    (re.compile(r"&(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);"), "an HTML entity"),
+    (re.compile(r"`"), "a backtick"),
+    (re.compile(r"\*\*|__"), "Markdown emphasis"),
+    (re.compile(r"\[[^\]]*\]\("), "a Markdown link"),
+)
 
 FORMATTERS = ("INTEGER", "DECIMAL_POINT_1_PLACE", "DECIMAL_POINT_2_PLACE", "DECIMAL_POINT_3_PLACE",
               "ELAPSED_TIME_CENTISECOND", "ELAPSED_TIME_MINUTE", "ELAPSED_TIME_SECOND", "MONEY_POUND_DECIMAL",
               "MONEY_POUND", "MONEY_DOLLAR_DECIMAL", "MONEY_DOLLAR", "MONEY_EURO_DECIMAL", "MONEY_EURO",
               "MONEY_FRANC_DECIMAL", "MONEY_FRANC", "MONEY_KRONER_DECIMAL", "MONEY_KRONER", "MONEY_YEN")
+GC_LABELS = {  # how App Store Connect's form names an enum value, for the sheet
+    "ASC": "Low to high", "DESC": "High to low", "BEST_SCORE": "Best score", "MOST_RECENT_SCORE": "Most recent score",
+    "SHOW_FOR_ALL": "Show for all", "HIDE_FOR_ALL": "Hide for all", "INTEGER": "Integer",
+}
+
+# (key, label as App Store Connect's form shows it, kind, required). In the form's order.
 GC = {
     "achievements": {
-        "list": "gameCenterAchievementsV2", "type": "gameCenterAchievements", "path": "/v2/gameCenterAchievements",
-        "vtype": "gameCenterAchievementVersions", "vpath": "/v2/gameCenterAchievementVersions",
-        "ltype": "gameCenterAchievementLocalizations", "lpath": "/v2/gameCenterAchievementLocalizations",
-        "required": {"referenceName": str, "points": int, "showBeforeEarned": bool, "repeatable": bool},
-        "optional": {},
-        "enums": {},
-        "loc_required": ("name", "beforeEarnedDescription", "afterEarnedDescription"),
-        "loc_optional": (),
+        "noun": "achievement", "list": "gameCenterAchievementsV2", "type": "gameCenterAchievements",
+        "path": "/v2/gameCenterAchievements", "vtype": "gameCenterAchievementVersions",
+        "vpath": "/v2/gameCenterAchievementVersions", "ltype": "gameCenterAchievementLocalizations",
+        "lpath": "/v2/gameCenterAchievementLocalizations",
+        "attrs": (("referenceName", "Reference name", "text", True),
+                  ("vendorIdentifier", "Achievement ID", "id", True),
+                  ("points", "Points", "points", True),
+                  ("showBeforeEarned", "Hidden", "hidden", True),
+                  ("repeatable", "Achievable more than once", "bool", True)),
+        "locs": (("name", "Display name", "text", True),
+                 ("afterEarnedDescription", "Earned description", "text", True),
+                 ("beforeEarnedDescription", "Pre-earned description", "text", True)),
+        "image_required": True,
     },
     "leaderboards": {
-        "list": "gameCenterLeaderboardsV2", "type": "gameCenterLeaderboards", "path": "/v2/gameCenterLeaderboards",
-        "vtype": "gameCenterLeaderboardVersions", "vpath": "/v2/gameCenterLeaderboardVersions",
-        "ltype": "gameCenterLeaderboardLocalizations", "lpath": "/v2/gameCenterLeaderboardLocalizations",
-        "required": {"referenceName": str, "defaultFormatter": str, "scoreSortType": str, "submissionType": str},
-        "optional": {"scoreRangeStart": str, "scoreRangeEnd": str, "recurrenceStartDate": str,
-                     "recurrenceDuration": str, "recurrenceRule": str, "visibility": str},
-        "enums": {"defaultFormatter": FORMATTERS, "scoreSortType": ("ASC", "DESC"),
-                  "submissionType": ("BEST_SCORE", "MOST_RECENT_SCORE"),
-                  "visibility": ("SHOW_FOR_ALL", "HIDE_FOR_ALL")},
-        "loc_required": ("name",),
-        "loc_optional": ("description", "formatterOverride", "formatterSuffix", "formatterSuffixSingular"),
+        "noun": "leaderboard", "list": "gameCenterLeaderboardsV2", "type": "gameCenterLeaderboards",
+        "path": "/v2/gameCenterLeaderboards", "vtype": "gameCenterLeaderboardVersions",
+        "vpath": "/v2/gameCenterLeaderboardVersions", "ltype": "gameCenterLeaderboardLocalizations",
+        "lpath": "/v2/gameCenterLeaderboardLocalizations",
+        "attrs": (("referenceName", "Reference name", "text", True),
+                  ("vendorIdentifier", "Leaderboard ID", "id", True),
+                  ("defaultFormatter", "Score format", FORMATTERS, True),
+                  ("submissionType", "Score submission", ("BEST_SCORE", "MOST_RECENT_SCORE"), True),
+                  ("scoreSortType", "Sort order", ("ASC", "DESC"), True),
+                  ("scoreRangeStart", "Score range start", "score", False),
+                  ("scoreRangeEnd", "Score range end", "score", False),
+                  ("recurrenceStartDate", "Start date and time (UTC)", "datetime", False),
+                  ("recurrenceDuration", "Duration", "duration", False),
+                  ("recurrenceRule", "Restarts every", "text", False),
+                  ("visibility", "Visibility", ("SHOW_FOR_ALL", "HIDE_FOR_ALL"), False)),
+        "locs": (("name", "Display name", "text", True),
+                 ("description", "Description", "text", False),
+                 ("formatterSuffixSingular", "Score format suffix (singular)", "suffix", False),
+                 ("formatterSuffix", "Score format suffix (plural)", "suffix", False),
+                 ("formatterOverride", "Score format override", FORMATTERS, False)),
+        "image_required": False,
     },
 }
+GC_EXTRA_KEYS = ("localizations", "image", "toConfirm")
 NEW_VERSION = "${new-version}"  # a local id: it ties the inline version in "included" to the relationship
 
 
-def load_gc_file(path, kind):
-    """The JSON file for an upsert, checked strictly: a typo must not become a half-made achievement."""
-    spec = GC[kind]
+def gc_plain_text(value, kind):
+    """Why value is not plain text for App Store Connect, or None."""
+    if not isinstance(value, str):
+        return "must be text"
+    if not value.strip():
+        return "is empty"
+    if value != value.rstrip() or (kind != "suffix" and value != value.lstrip()):
+        return "starts or ends with white space" if kind != "suffix" else "ends with white space"
+    for ch in value:
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            return f"contains a control or invisible character (U+{ord(ch):04X})"
+    for pattern, what in GC_NOT_PLAIN:
+        if pattern.search(value):
+            return f"contains {what}; App Store Connect shows text exactly as typed"
+    return None
+
+
+def gc_check_value(kind, value):
+    """Why value is wrong for a field of this kind, or None."""
+    if isinstance(kind, tuple):
+        return None if isinstance(value, str) and value in kind else "must be one of " + ", ".join(kind)
+    if kind in ("text", "suffix"):
+        return gc_plain_text(value, kind)
+    if kind == "id":
+        if not isinstance(value, str) or not GC_ID_RE.fullmatch(value):
+            return "must be letters, digits, dots and underscores only"
+        if len(value) > GC_ID_MAX:
+            return f"is {len(value)} characters; Apple allows {GC_ID_MAX}"
+        return None
+    if kind == "points":
+        if type(value) is not int:
+            return "must be a whole number"
+        if not 0 <= value <= GC_POINTS_MAX:
+            return f"is {value}; Apple allows at most {GC_POINTS_MAX} points per achievement (and no negative)"
+        return None
+    if kind in ("bool", "hidden"):
+        return None if type(value) is bool else "must be true or false"
+    if kind == "score":
+        if type(value) is not int:
+            return "must be a whole number (Apple: a 64-bit signed integer)"
+        return None if GC_SCORE_MIN <= value <= GC_SCORE_MAX else "is outside the 64-bit signed range"
+    if kind == "datetime":
+        return None if isinstance(value, str) and GC_DATE_TIME_RE.fullmatch(value) else \
+            "must be an ISO 8601 date and time with its zone, e.g. 2026-12-17T00:00:00Z"
+    if kind == "duration":
+        return None if isinstance(value, str) and GC_DURATION_RE.fullmatch(value) else \
+            "must be an ISO 8601 duration, e.g. P1D"
+    raise AssertionError(kind)
+
+
+def gc_no_duplicate_keys(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError(f"the key {key!r} appears twice in one object")
+        seen[key] = value
+    return seen
+
+
+def read_gc_file(path):
+    """(bytes, sha256 hex, parsed JSON) of a definition file. Bad JSON or a key given twice is refused."""
     try:
-        with open(path, encoding="utf-8") as f:
-            items = json.load(f)
-    except (OSError, ValueError) as e:
+        with open(path, "rb") as f:
+            raw = f.read()
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=gc_no_duplicate_keys)
+    except (OSError, ValueError, UnicodeDecodeError) as e:
         raise Fail(f"Cannot read {path}: {e}", 2)
+    return raw, hashlib.sha256(raw).hexdigest(), doc
+
+
+def gc_sections(path, doc, kind=None):
+    """{kind: items} from a definition file: the one-file format ({"format", "achievements",
+    "leaderboards"}) or, for one kind, the older bare list."""
+    if isinstance(doc, list):
+        if kind is None:
+            raise Fail(f"{path} is a bare list; the one-file format is an object with \"format\": "
+                       f"\"{GC_FORMAT}\" (docs/asc.md).", 2)
+        return {kind: doc}
+    if not isinstance(doc, dict):
+        raise Fail(f"{path} must hold a JSON object (or, for one kind, a list).", 2)
+    unknown = sorted(set(doc) - {"format", "achievements", "leaderboards"})
+    if doc.get("format") != GC_FORMAT or unknown:
+        raise Fail(f"{path}: needs \"format\": \"{GC_FORMAT}\" and only the keys achievements and leaderboards"
+                   + (f" (unknown: {', '.join(unknown)})" if unknown else "") + ".", 2)
+    out = {k: doc[k] for k in GC if k in doc}
+    if not out:
+        raise Fail(f"{path} holds no achievements or leaderboards.", 2)
+    if kind is not None and kind not in out:
+        raise Fail(f"{path} has no {kind} section.", 2)
+    return out  # every section, so the whole file is checked even when one kind is written
+
+
+def gc_check_section(kind, items, problems, ids):
+    """Checks one kind's items. Appends to problems; returns {vendorIdentifier: [field to confirm, ...]}."""
+    spec = GC[kind]
+    incomplete = {}
     if not isinstance(items, list) or not items:
-        raise Fail(f"{path} must hold a non-empty JSON list of {kind}.", 2)
-    seen = set()
+        problems.append(f"{kind}: must be a non-empty list.")
+        return incomplete
+    attr_keys = [a[0] for a in spec["attrs"]]
+    loc_keys = [l[0] for l in spec["locs"]]
     for n, item in enumerate(items, 1):
-        where = f"{path} item {n}"
+        where = f"{kind} item {n}"
         if not isinstance(item, dict):
-            raise Fail(f"{where}: must be an object.", 2)
+            problems.append(f"{where}: must be an object.")
+            continue
         vid = item.get("vendorIdentifier")
-        if not isinstance(vid, str) or not vid.strip():
-            raise Fail(f"{where}: vendorIdentifier (the full ID) is required.", 2)
-        if vid in seen:
-            raise Fail(f"{where}: vendorIdentifier {vid} appears twice.", 2)
-        seen.add(vid)
-        allowed = {"vendorIdentifier", "localizations", *spec["required"], *spec["optional"]}
-        unknown = sorted(set(item) - allowed)
+        if isinstance(vid, str):
+            where += f" ({vid})"
+        confirm_notes = item.get("toConfirm", {})
+        if not isinstance(confirm_notes, dict) or not all(isinstance(v, str) and v.strip() for v in confirm_notes.values()):
+            problems.append(f"{where}: toConfirm must map each field to a note saying where its value is to come from.")
+            confirm_notes = {}
+        unknown = sorted(set(item) - set(attr_keys) - set(GC_EXTRA_KEYS))
         if unknown:
-            raise Fail(f"{where} ({vid}): unknown key(s) {', '.join(unknown)}.", 2)
-        for key, kind_of in {**spec["required"], **spec["optional"]}.items():
-            if key not in item:
-                if key in spec["required"]:
-                    raise Fail(f"{where} ({vid}): {key} is required.", 2)
-                continue
-            value = item[key]
-            if type(value) is not kind_of:
-                raise Fail(f"{where} ({vid}): {key} must be {kind_of.__name__}.", 2)
-            if key in spec["enums"] and value not in spec["enums"][key]:
-                raise Fail(f"{where} ({vid}): {key} must be one of {', '.join(spec['enums'][key])}.", 2)
+            problems.append(f"{where}: unknown key(s) {', '.join(unknown)}.")
         locs = item.get("localizations")
+        valid_confirm = set(attr_keys) - {"vendorIdentifier"}
+        if isinstance(locs, dict):
+            valid_confirm |= {f"localizations.{loc}.{k}" for loc in locs for k in loc_keys}
+        for key in confirm_notes:
+            if key not in valid_confirm:
+                problems.append(f"{where}: toConfirm names {key}, which is not a field of this {spec['noun']}.")
+        todo = []
+        for key, label, fkind, required in spec["attrs"]:
+            if key in item:
+                if key in confirm_notes:
+                    problems.append(f"{where}: {key} has a value and is also listed in toConfirm.")
+                why = gc_check_value(fkind, item[key])
+                if why:
+                    problems.append(f"{where}: {key} ({label}) {why}.")
+            elif key in confirm_notes:
+                todo.append(key)
+            elif required:
+                problems.append(f"{where}: {key} ({label}) is required.")
+        if isinstance(vid, str):
+            if vid in ids:
+                problems.append(f"{where}: vendorIdentifier {vid} appears twice in the file.")
+            ids.add(vid)
+        if kind == "leaderboards":
+            def given(k):
+                return k in item or k in confirm_notes
+            if given("scoreRangeStart") != given("scoreRangeEnd"):
+                problems.append(f"{where}: a score range needs both scoreRangeStart and scoreRangeEnd (Apple).")
+            elif "scoreRangeStart" in item and item.get("scoreRangeStart") == item.get("scoreRangeEnd"):
+                problems.append(f"{where}: scoreRangeStart and scoreRangeEnd must differ (Apple).")
+            recurring = [given(k) for k in ("recurrenceStartDate", "recurrenceDuration", "recurrenceRule")]
+            if any(recurring) and not all(recurring):
+                problems.append(f"{where}: a recurring leaderboard needs recurrenceStartDate, recurrenceDuration "
+                                "and recurrenceRule together (Apple: start, duration and restart interval).")
         if not isinstance(locs, dict) or not locs:
-            raise Fail(f"{where} ({vid}): localizations must map at least one locale to its text.", 2)
-        for locale, text in locs.items():
-            if not isinstance(text, dict):
-                raise Fail(f"{where} ({vid}) {locale}: must be an object.", 2)
-            bad = sorted(set(text) - set(spec["loc_required"]) - set(spec["loc_optional"]))
-            missing = [k for k in spec["loc_required"] if not isinstance(text.get(k), str) or not text[k].strip()]
-            if bad or missing or not all(isinstance(v, str) for v in text.values()):
-                raise Fail(f"{where} ({vid}) {locale}: needs text for {', '.join(spec['loc_required'])}"
-                           + (f"; unknown key(s) {', '.join(bad)}" if bad else "") + ".", 2)
-    return items
+            problems.append(f"{where}: localizations must map at least one locale to its text (Apple).")
+        else:
+            for locale, text in locs.items():
+                if not GC_LOCALE_RE.fullmatch(locale):
+                    problems.append(f"{where}: {locale!r} is not a locale such as en-US.")
+                if not isinstance(text, dict):
+                    problems.append(f"{where} {locale}: must be an object.")
+                    continue
+                bad = sorted(set(text) - set(loc_keys))
+                if bad:
+                    problems.append(f"{where} {locale}: unknown key(s) {', '.join(bad)}.")
+                for key, label, fkind, required in spec["locs"]:
+                    path = f"localizations.{locale}.{key}"
+                    if key in text:
+                        if path in confirm_notes:
+                            problems.append(f"{where}: {path} has a value and is also listed in toConfirm.")
+                        why = gc_check_value(fkind, text[key])
+                        if why:
+                            problems.append(f"{where} {locale}: {key} ({label}) {why}.")
+                    elif path in confirm_notes:
+                        todo.append(path)
+                    elif required:
+                        problems.append(f"{where} {locale}: {key} ({label}) is required.")
+        if "image" in item and not (isinstance(item["image"], str) and GC_IMAGE_RE.fullmatch(item["image"])
+                                    and ".." not in item["image"].split("/")):
+            problems.append(f"{where}: image must be a relative path to a .png, .jpg or .jpeg file.")
+        if todo and isinstance(vid, str):
+            incomplete[vid] = todo
+    if kind == "achievements":
+        good = [i for i in items if isinstance(i, dict)]
+        if len(good) > GC_ACHIEVEMENTS_MAX:
+            problems.append(f"achievements: {len(good)} in the file; Apple allows {GC_ACHIEVEMENTS_MAX} per app.")
+        total = sum(i["points"] for i in good if type(i.get("points")) is int)
+        if total > GC_POINTS_TOTAL:
+            problems.append(f"achievements: {total} points in all; Apple allows {GC_POINTS_TOTAL}.")
+    return incomplete
+
+
+def gc_check_file(path, kind=None):
+    """(bytes, sha256, {kind: items}, {vid: [fields to confirm]}). Refuses (exit 2) anything invalid,
+    listing every problem; an item with fields still to confirm is incomplete, not invalid."""
+    raw, digest, doc = read_gc_file(path)
+    sections = gc_sections(path, doc, kind)
+    problems, incomplete, ids = [], {}, set()
+    for k, items in sections.items():
+        incomplete.update(gc_check_section(k, items, problems, ids))
+    if problems:
+        raise Fail(f"{path} is not valid; nothing was read from or sent to App Store Connect:\n"
+                   + "\n".join("  " + p for p in problems), 2)
+    if kind is not None:
+        sections = {kind: sections[kind]}
+        incomplete = {i["vendorIdentifier"]: incomplete[i["vendorIdentifier"]]
+                      for i in sections[kind] if i["vendorIdentifier"] in incomplete}
+    return raw, digest, sections, incomplete
+
+
+def gc_points_total(items):
+    return sum(i.get("points", 0) for i in items)
+
+
+def cmd_game_center_validate(api, args):
+    _, digest, sections, incomplete = gc_check_file(args.file)
+    for kind, items in sections.items():
+        for item in items:
+            vid = item["vendorIdentifier"]
+            if vid in incomplete:
+                notes = item["toConfirm"]
+                api.say(f"INCOMPLETE  {vid}: to confirm " + "; ".join(f"{k} ({notes[k]})" for k in incomplete[vid]))
+            else:
+                api.say(f"OK          {vid}")
+    if "achievements" in sections:
+        a = sections["achievements"]
+        api.say(f"Achievements: {len(a)} (Apple allows {GC_ACHIEVEMENTS_MAX}), "
+                f"{gc_points_total(a)} points (Apple allows {GC_POINTS_TOTAL}).")
+    if "leaderboards" in sections:
+        api.say(f"Leaderboards: {len(sections['leaderboards'])}.")
+    api.say(f"sha256 {digest}")
+    if incomplete:
+        api.say(f"{len(incomplete)} item(s) have fields to confirm and cannot be written until they are filled in; "
+                "complete items can be written one at a time with --only.")
+        return 4
+    return 0
+
+
+# --- Game Center: comparing with App Store Connect --------------------------
+
+def gc_norm(kind, value):
+    """A value as compared: App Store Connect may hand a score range back as text."""
+    if kind == "score" and isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
+        return int(value)
+    return value
 
 
 def gc_attributes(item, spec):
-    return {k: item[k] for k in (*spec["required"], *spec["optional"]) if k in item}
+    """The attributes a write sends: those in the file, in Apple's names. vendorIdentifier only on create."""
+    return {k: item[k] for k, _, _, _ in spec["attrs"] if k in item and k != "vendorIdentifier"}
 
 
 def gc_create_body(item, spec, detail_id):
@@ -891,9 +1154,145 @@ def gc_loc_body(spec, version_id, locale, text):
     return resource(spec["ltype"], {"locale": locale, **text}, {"version": (spec["vtype"], version_id)})
 
 
+def gc_answer_id(answer, what):
+    """The id in an App Store Connect answer ({"data": {"id": ...}} or a resource), or Fail."""
+    data = answer.get("data", answer) if isinstance(answer, dict) else None
+    rid = data.get("id") if isinstance(data, dict) else None
+    if not isinstance(rid, str) or not rid:
+        raise Fail(f"App Store Connect's answer to {what} was not in the expected form (no id). The item may "
+                   "have been created: run the plan again before retrying.", 1)
+    return rid
+
+
+def gc_plan_item(api, spec, item, have, incomplete):
+    """One item's plan entry: {"id", "status", "changes", "reason", "actions"}.
+    status: create, update, unchanged, refused or incomplete. actions are the writes an
+    update needs: ("PATCH" | "POST", path, body)."""
+    vid = item["vendorIdentifier"]
+    kinds = {k: fk for k, _, fk, _ in spec["attrs"]}
+    entry = {"id": vid, "status": None, "changes": [], "reason": "", "actions": []}
+    if have is None:
+        entry["changes"] = [{"field": k, "old": None, "new": item[k]} for k, _, _, _ in spec["attrs"] if k in item]
+        for locale, text in item["localizations"].items():
+            entry["changes"] += [{"field": f"{locale} {k}", "old": None, "new": text[k]}
+                                 for k, _, _, _ in spec["locs"] if k in text]
+        entry["status"] = "incomplete" if incomplete else "create"
+        if incomplete:
+            entry["reason"] = "fields to confirm: " + ", ".join(incomplete)
+        return entry
+    a = attrs(have)
+    if a.get("archived"):
+        entry.update(status="refused", reason="archived in App Store Connect; this tool never unarchives")
+        return entry
+    for k in incomplete:
+        if "." not in k:
+            entry["changes"].append({"field": k, "old": a.get(k), "new": None, "note": "to confirm"})
+    attr_diff = {k: v for k, v in gc_attributes(item, spec).items() if gc_norm(kinds[k], a.get(k)) != v}
+    entry["changes"] += [{"field": k, "old": a.get(k), "new": v} for k, v in attr_diff.items()]
+    versions = api.get_all(f"{spec['path']}/{have['id']}/versions", {"limit": 200})["data"]
+    states = [attrs(v).get("state") for v in versions]
+    # Fail closed: a state outside the known lists (or none) could hide a live or in-review version.
+    unknown = sorted({"no state" if st is None else str(st) for st in states
+                      if st not in GC_DRAFT + GC_IN_REVIEW + GC_RELEASED})
+    if unknown:
+        entry.update(status="refused", reason=f"a version of it is in a state this tool does not know "
+                     f"({', '.join(unknown)}), so it cannot tell whether the item is live or in review. "
+                     "Check it in App Store Connect")
+        return entry
+    drafts = [v for v in versions if attrs(v).get("state") in GC_DRAFT]
+    released = [v for v in versions if attrs(v).get("state") in GC_RELEASED]
+    # Text is compared with the one editable version, else with the newest version of any state.
+    compare = drafts[0] if len(drafts) == 1 else max(versions, key=lambda v: attrs(v).get("version") or 0, default=None)
+    loc_actions, text_changes = [], []
+    if compare is not None:
+        current = {attrs(l).get("locale"): l for l in
+                   api.get_all(f"{spec['vpath']}/{compare['id']}/localizations", {"limit": 200})["data"]}
+        for locale, text in item["localizations"].items():
+            for k, _, _, _ in spec["locs"]:
+                if f"localizations.{locale}.{k}" in incomplete and locale in current:
+                    entry["changes"].append({"field": f"{locale} {k}", "old": attrs(current[locale]).get(k),
+                                             "new": None, "note": "to confirm"})
+            if locale not in current:
+                text_changes += [{"field": f"{locale} {k}", "old": None, "new": v} for k, v in text.items()]
+                loc_actions.append(("POST", spec["lpath"], gc_loc_body(spec, compare["id"], locale, text)))
+                continue
+            diff = {k: v for k, v in text.items() if attrs(current[locale]).get(k) != v}
+            if diff:
+                lid = current[locale]["id"]
+                text_changes += [{"field": f"{locale} {k}", "old": attrs(current[locale]).get(k), "new": v}
+                                 for k, v in diff.items()]
+                loc_actions.append(("PATCH", f"{spec['lpath']}/{lid}", resource(spec["ltype"], diff, rid=lid)))
+    entry["changes"] += text_changes
+    if incomplete:
+        entry.update(status="incomplete", reason="fields to confirm: " + ", ".join(incomplete))
+        return entry
+    if not attr_diff and not text_changes and compare is not None:
+        entry["status"] = "unchanged"
+        return entry
+    why = []
+    if any(s in GC_IN_REVIEW for s in states):
+        why.append("a version is in review")
+    elif compare is None:
+        why.append("it has no version whose text can be read or changed")
+    elif released:
+        if "points" in attr_diff:
+            why.append("Apple does not allow changing the points once it is available to players")
+        other = sorted(set(attr_diff) - {"points"})
+        if other:
+            why.append(f"it is live, and this tool does not change {', '.join(other)} of a live {spec['noun']}")
+        if text_changes and len(drafts) != 1:
+            why.append("its text is live: new text needs a new version of the item, which this tool does not make")
+    elif len(drafts) != 1:
+        why.append(f"it has {len(drafts)} editable versions where one was expected")
+    if why:
+        entry.update(status="refused", reason="; ".join(why) + ". Change it in App Store Connect, or fix the file")
+        return entry
+    if attr_diff:
+        entry["actions"].append(("PATCH", f"{spec['path']}/{have['id']}", resource(spec["type"], attr_diff, rid=have["id"])))
+    entry["actions"] += loc_actions
+    entry["status"] = "update"
+    return entry
+
+
+def gc_show(value):
+    return "(empty)" if value is None else json.dumps(value, ensure_ascii=False)
+
+
+def gc_write_plan(api, args, kind, digest, entries, extra):
+    path = getattr(args, "plan_out", None)
+    if not path:
+        return
+    plan = {"format": GC_PLAN_FORMAT, "kind": kind, "file_sha256": digest,
+            "items": [{k: e[k] for k in ("id", "status", "changes", "reason")} for e in entries],
+            "notInFile": extra}
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(plan, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+    except OSError as e:
+        raise Fail(f"Cannot write the plan file {path}: {e}", 1)
+
+
 def cmd_game_center(api, args, kind):
     spec = GC[kind]
-    items = load_gc_file(args.file, kind)
+    _, digest, sections, incomplete = gc_check_file(args.file, kind)
+    items = sections[kind]
+    if args.only:
+        items = [i for i in items if i["vendorIdentifier"] == args.only]
+        if not items:
+            raise Fail(f"--only {args.only}: no {spec['noun']} with that vendorIdentifier in {args.file}.", 2)
+    writing = not api.dry_run and args.yes
+    if writing:
+        # Checked before any request: what is written must be byte for byte what Joe approved.
+        if not args.approved_sha256:
+            raise Fail(f"Nothing was sent: a write needs --approved-sha256 with the hash on the approved review "
+                       f"sheet (this file's is {digest}).", 2)
+        if args.approved_sha256.strip().lower() != digest:
+            raise Fail(f"Nothing was sent: {args.file} has changed since it was approved (approved "
+                       f"{args.approved_sha256.strip()}, now {digest}). Render the sheet again and get it approved.", 2)
+        todo = [i["vendorIdentifier"] for i in items if i["vendorIdentifier"] in incomplete]
+        if todo:
+            raise Fail(f"Nothing was sent: {', '.join(todo)} still have fields to confirm.", 2)
     app_id = find_app(api, args.app)
     detail = api.get(f"/v1/apps/{app_id}/gameCenterDetail", {"include": "gameCenterGroup"},
                      note="the app's Game Center detail")
@@ -902,7 +1301,7 @@ def cmd_game_center(api, args, kind):
                 note=f"which {kind} exist already (matched on vendorIdentifier)")
         confirm(api, args, [f"create or update {len(items)} {kind}; a dry run cannot tell which exist, so each "
                             "is shown as a create. One that exists gets a PATCH of its changed attributes "
-                            "and text instead."])
+                            "and text instead; one that is live or in review is refused."])
         for item in items:
             api.write("POST", spec["path"], gc_create_body(item, spec, "{game-center-detail-id}"))
             api.get(f"{spec['path']}/{{new-item-id}}/versions", {"limit": 200}, note="the version made with it")
@@ -915,75 +1314,81 @@ def cmd_game_center(api, args, kind):
         raise Fail(f"This app is in a Game Center group; its {kind} belong to the group, which this command "
                    "does not handle.", 1)
     detail_id = detail["data"]["id"]
-    existing = {attrs(e).get("vendorIdentifier"): e
-                for e in api.get_all(f"/v1/gameCenterDetails/{detail_id}/{spec['list']}", {"limit": 200})["data"]}
-    plan, lines, skipped = [], [], []
-    for item in items:
-        vid = item["vendorIdentifier"]
-        have = existing.get(vid)
-        if have is None:
-            lines.append(f"{vid}: create, with text for {', '.join(sorted(item['localizations']))}")
-            plan.append(("create", item, None))
-            continue
-        if attrs(have).get("archived"):
-            skipped.append(f"{vid}: archived in App Store Connect")
-            continue
-        changed = {k: v for k, v in gc_attributes(item, spec).items() if attrs(have).get(k) != v}
-        versions = api.get_all(f"{spec['path']}/{have['id']}/versions", {"limit": 200})["data"]
-        draft = [v for v in versions if attrs(v).get("state") in ("PREPARE_FOR_SUBMISSION", "REJECTED",
-                                                                  "DEVELOPER_REJECTED")]
-        loc_actions = []
-        if len(draft) == 1:
-            current = {attrs(l).get("locale"): l for l in
-                       api.get_all(f"{spec['vpath']}/{draft[0]['id']}/localizations", {"limit": 200})["data"]}
-            for locale, text in item["localizations"].items():
-                if locale not in current:
-                    loc_actions.append(("POST", spec["lpath"], gc_loc_body(spec, draft[0]["id"], locale, text)))
-                    lines.append(f"{vid}: add {locale} text")
-                else:
-                    diff = {k: v for k, v in text.items() if attrs(current[locale]).get(k) != v}
-                    if diff:
-                        lid = current[locale]["id"]
-                        loc_actions.append(("PATCH", f"{spec['lpath']}/{lid}", resource(spec["ltype"], diff, rid=lid)))
-                        lines.append(f"{vid}: change {locale} {', '.join(sorted(diff))}")
-        else:
-            states = ", ".join(str(attrs(v).get("state")) for v in versions) or "no versions"
-            skipped.append(f"{vid}: nothing sent, it has no single editable version ({states}), so its text "
-                           "was not compared"
-                           + (f" and these changes were not made: {', '.join(sorted(changed))}" if changed else "")
-                           + "; change it in App Store Connect")
-            continue
-        if changed:
-            lines.append(f"{vid}: change " + ", ".join(f"{k} {attrs(have).get(k)!r} -> {v!r}"
-                                                         for k, v in sorted(changed.items())))
-        if changed or loc_actions:
-            plan.append(("update", item, (have["id"], changed, loc_actions)))
-    for line in skipped:
-        api.say("Skipped " + line)
-    if not plan:
-        api.say(f"All {len(items) - len(skipped)} {kind} checked already match {args.file}. Nothing to do.")
-        return 1 if skipped else 0
-    confirm(api, args, lines)
-    for action, item, extra in plan:
-        vid = item["vendorIdentifier"]
-        if action == "create":
-            made = api.write("POST", spec["path"], gc_create_body(item, spec, detail_id))
-            versions = api.get_all(f"{spec['path']}/{made['data']['id']}/versions", {"limit": 200})["data"]
-            if len(versions) != 1:
-                raise Fail(f"{vid} was created, but it has {len(versions)} versions where one was expected; "
-                           "its text was not added. Run the command again.", 1)
-            for locale, text in item["localizations"].items():
-                api.write("POST", spec["lpath"], gc_loc_body(spec, versions[0]["id"], locale, text))
-            api.say(f"Created {vid}.")
-        else:
-            rid, changed, loc_actions = extra
-            if changed:
-                api.write("PATCH", f"{spec['path']}/{rid}", resource(spec["type"], changed, rid=rid))
-            for method, path, body in loc_actions:
-                api.write(method, path, body)
-            api.say(f"Updated {vid}.")
-    api.say("Images and going live are not handled here: add each image and submit the new items in App Store Connect.")
-    return 1 if skipped else 0
+    listed = api.get_all(f"/v1/gameCenterDetails/{detail_id}/{spec['list']}", {"limit": 200})["data"]
+    existing = {attrs(e).get("vendorIdentifier"): e for e in listed}
+    entries = [gc_plan_item(api, spec, item, existing.get(item["vendorIdentifier"]),
+                            incomplete.get(item["vendorIdentifier"], [])) for item in items]
+    in_file = {i["vendorIdentifier"] for i in sections[kind]}
+    extra = [{"id": vid, "referenceName": attrs(e).get("referenceName"), "archived": bool(attrs(e).get("archived")),
+              "points": attrs(e).get("points")} for vid, e in existing.items() if vid not in in_file]
+    # Apple's limits count every achievement of the app, so those only in App Store Connect count too.
+    if kind == "achievements":
+        others = [e for e in extra if not e["archived"]]
+        count = len(sections[kind]) + len(others)
+        total = gc_points_total(sections[kind]) + sum(e["points"] or 0 for e in others)
+        over = []
+        if count > GC_ACHIEVEMENTS_MAX:
+            over.append(f"{count} achievements with those only in App Store Connect; Apple allows {GC_ACHIEVEMENTS_MAX}")
+        if total > GC_POINTS_TOTAL:
+            over.append(f"{total} points with those only in App Store Connect; Apple allows {GC_POINTS_TOTAL}")
+        for e in entries:
+            if over and e["status"] in ("create", "update"):
+                e.update(status="refused", reason="; ".join(over), actions=[])
+    api.say(f"Plan for {len(entries)} {kind} in {args.file} (sha256 {digest}):")
+    for e in entries:
+        api.say(f"  {e['status'].upper():<10} {e['id']}" + (f": {e['reason']}" if e["reason"] else ""))
+        for c in e["changes"]:
+            if e["status"] in ("update", "refused", "incomplete"):
+                api.say(f"      {c['field']}: {gc_show(c['old'])} -> "
+                        + ("(to confirm)" if c.get("note") else gc_show(c["new"])))
+    for e in extra:
+        api.say(f"  NOT IN FILE {e['id']} ({e['referenceName']}" + (", archived" if e["archived"] else "")
+                + "): in App Store Connect only; never deleted or archived by this tool")
+    gc_write_plan(api, args, kind, digest, entries, extra)
+    refused = [e for e in entries if e["status"] in ("refused", "incomplete")]
+    work = [e for e in entries if e["status"] in ("create", "update")]
+    if refused:
+        api.say(f"{len(refused)} {spec['noun']}(s) cannot be written as the file stands, so nothing will be sent"
+                + (" (use --only for one that can)." if work else "."))
+        return 1
+    if not work:
+        api.say(f"All {len(entries)} {kind} already match {args.file}. Nothing to do.")
+        report_status(api, args, "unchanged")
+        return 0
+    confirm(api, args, [f"{e['status']} {e['id']}" for e in work])
+    done, item_by_id = [], {i["vendorIdentifier"]: i for i in items}
+    for n, e in enumerate(work):
+        vid, steps = e["id"], []
+        try:
+            if e["status"] == "create":
+                item = item_by_id[vid]
+                made = api.write("POST", spec["path"], gc_create_body(item, spec, detail_id))
+                steps.append("created the item")
+                new_id = gc_answer_id(made, "the create")
+                versions = (api.get_all(f"{spec['path']}/{new_id}/versions", {"limit": 200}) or {}).get("data") or []
+                if len(versions) != 1:
+                    raise Fail(f"it has {len(versions)} versions where one was expected, so its text was not added.", 1)
+                version_id = gc_answer_id(versions[0], "the versions read")
+                for locale, text in item["localizations"].items():
+                    api.write("POST", spec["lpath"], gc_loc_body(spec, version_id, locale, text))
+                    steps.append(f"added its {locale} text")
+            else:
+                for method, path, body in e["actions"]:
+                    api.write(method, path, body)
+                    steps.append(f"{method} {path}")
+        except Fail as failure:
+            lines = [f"Stopped at {vid}: {failure}",
+                     "Written before it: " + (", ".join(done) or "nothing"),
+                     f"{vid}: " + ("; ".join(steps) if steps else "nothing written") + ", then stopped",
+                     "Not attempted: " + (", ".join(x["id"] for x in work[n + 1:]) or "nothing"),
+                     "Run the plan again (without --yes) to see what App Store Connect holds now."]
+            raise Fail("\n".join(lines), 1)
+        done.append(f"{vid} ({'created' if e['status'] == 'create' else 'updated'})")
+        api.say(("Created " if e["status"] == "create" else "Updated ") + vid + ".")
+    report_status(api, args, "changed")
+    api.say("Images, and putting new items live, are not done here: add each image and attach the new items "
+            "to an app version in App Store Connect (docs/asc.md).")
+    return 0
 
 
 def cmd_achievements(api, args):
@@ -992,6 +1397,153 @@ def cmd_achievements(api, args):
 
 def cmd_leaderboards(api, args):
     return cmd_game_center(api, args, "leaderboards")
+
+
+# --- Game Center: review sheet ---------------------------------------------
+
+def gc_display(kind, value):
+    if isinstance(kind, tuple):
+        label = GC_LABELS.get(value) or value.replace("_", " ").capitalize()
+        return f"{label} ({value})" if label != value else value
+    if kind == "hidden":
+        return "No" if value else "Yes"
+    if kind == "bool":
+        return "Yes" if value else "No"
+    return str(value)
+
+
+def gc_load_plans(paths, digest):
+    plans = {}
+    for path in paths or []:
+        _, _, plan = read_gc_file(path)
+        if not isinstance(plan, dict) or plan.get("format") != GC_PLAN_FORMAT or plan.get("kind") not in GC:
+            raise Fail(f"{path} is not a plan written by --plan-out.", 2)
+        if plan.get("file_sha256") != digest:
+            raise Fail(f"{path} was made from another version of the file (sha256 {plan.get('file_sha256')}); "
+                       "run the plan again.", 2)
+        plans[plan["kind"]] = plan
+    return plans
+
+
+def gc_sheet_html(path, digest, sections, incomplete, plans):
+    e = lambda v: html.escape(str(v), quote=True)  # noqa: E731
+    rows_out = []
+
+    def field(label, value, api_name=None, todo=None):
+        if todo is not None:
+            return (f'<tr class="todo"><th>{e(label)}</th><td><strong>TO CONFIRM</strong>: {e(todo)}</td>'
+                    f'<td></td></tr>')
+        shown = e(value)
+        api = f' <span class="api">{e(api_name)}</span>' if api_name else ""
+        return (f'<tr><th>{e(label)}{api}</th><td class="v">{shown}</td>'
+                f'<td><button type="button" data-copy="{e(value)}">Copy</button></td></tr>')
+
+    blocks, summary = [], []
+    for kind, items in sections.items():
+        spec = GC[kind]
+        plan = plans.get(kind)
+        status = {p["id"]: p for p in (plan or {}).get("items", [])}
+        blocks.append(f'<h2>{e(kind.capitalize())} ({len(items)})</h2>')
+        for n, item in enumerate(items, 1):
+            vid = item["vendorIdentifier"]
+            notes = item.get("toConfirm", {})
+            p = status.get(vid)
+            badge = (f'<span class="st st-{e(p["status"])}">{e(p["status"].upper())}</span>' if p
+                     else '<span class="st">no plan</span>')
+            rows = [field(label, gc_display(fk, item[k]), k) if k in item else
+                    field(label, None, k, notes[k]) if k in notes else
+                    f'<tr class="unset"><th>{e(label)} <span class="api">{e(k)}</span></th><td>(leave empty)</td><td></td></tr>'
+                    for k, label, fk, _ in spec["attrs"]]
+            for locale, text in item["localizations"].items():
+                rows.append(f'<tr class="sub"><th colspan="3">Localization: {e(locale)}</th></tr>')
+                rows.append(field("Language", locale, "locale"))
+                for k, label, fk, _ in spec["locs"]:
+                    ck = f"localizations.{locale}.{k}"
+                    if k in text:
+                        rows.append(field(label, gc_display(fk, text[k]) if isinstance(fk, tuple) else text[k], k))
+                    elif ck in notes:
+                        rows.append(field(label, None, k, notes[ck]))
+                    else:
+                        rows.append(f'<tr class="unset"><th>{e(label)} <span class="api">{e(k)}</span></th>'
+                                    f'<td>(leave empty)</td><td></td></tr>')
+                img = item.get("image")
+                need = "required" if spec["image_required"] else "optional"
+                rows.append(f'<tr><th>Image ({need})</th><td>'
+                            + (f'<code>{e(img)}</code>, ' if img else "no file named, ")
+                            + f'{e(GC_IMAGE_RULE)}. <strong>Upload by hand</strong> in App Store Connect.</td>'
+                            + (f'<td><button type="button" data-copy="{e(img)}">Copy</button></td></tr>' if img else '<td></td></tr>'))
+            changes = ""
+            if p and (p.get("reason") or (p["status"] != "unchanged" and p.get("changes"))):
+                lis = "".join(f'<li>{e(c["field"])}: {e(gc_show(c.get("old")))} &rarr; '
+                              + ("(to confirm)" if c.get("note") else e(gc_show(c.get("new")))) + "</li>"
+                              for c in (p.get("changes") or []))
+                changes = (f'<div class="plan">{e(p.get("reason") or "")}' + (f"<ul>{lis}</ul>" if lis else "") + "</div>")
+            blocks.append(f'<section class="item"><h3>{n}. {e(item.get("referenceName", vid))} {badge}</h3>'
+                          f'<p class="id">{e(vid)}</p>{changes}<table>{"".join(rows)}</table></section>')
+        if plan and plan.get("notInFile"):
+            lis = "".join(f'<li><code>{e(x["id"])}</code> ({e(x.get("referenceName"))}'
+                          + (", archived" if x.get("archived") else "") + ")</li>" for x in plan["notInFile"])
+            blocks.append(f'<section class="item"><h3>In App Store Connect but not in the file</h3>'
+                          f'<p>Listed only; never deleted or archived.</p><ul>{lis}</ul></section>')
+        if kind == "achievements":
+            summary.append(f"{len(items)} achievements (Apple allows {GC_ACHIEVEMENTS_MAX}), "
+                           f"{gc_points_total(items)} points (Apple allows {GC_POINTS_TOTAL})")
+        else:
+            summary.append(f"{len(items)} leaderboards")
+        if plan:
+            counts = {}
+            for p in plan["items"]:
+                counts[p["status"]] = counts.get(p["status"], 0) + 1
+            summary.append(f"{kind} plan: " + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
+        else:
+            summary.append(f"{kind}: no plan supplied (status against App Store Connect not shown)")
+    total = sum(len(items) for items in sections.values())
+    if incomplete:
+        ready = (f'<p class="todo"><strong>{e(total - len(incomplete))} of {e(total)} item(s) are ready to '
+                 f'approve.</strong> Not ready (fields to confirm): {e(", ".join(incomplete))}. Complete items '
+                 "can be written one at a time with <code>--only</code> while the incomplete ones wait.</p>")
+    else:
+        ready = f"<p><strong>All {e(total)} item(s) are complete and ready to approve.</strong></p>"
+    script = ("document.addEventListener('click',function(ev){var b=ev.target.closest('button[data-copy]');"
+              "if(!b)return;var t=b.getAttribute('data-copy');function done(){b.textContent='Copied';"
+              "setTimeout(function(){b.textContent='Copy'},1200)}function old(){var a=document.createElement('textarea');"
+              "a.value=t;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove();done()}"
+              "if(navigator.clipboard){navigator.clipboard.writeText(t).then(done,old)}else{old()}});")
+    style = ("body{font:15px -apple-system,system-ui,sans-serif;margin:2em auto;max-width:60em;padding:0 1em;color:#222}"
+             "table{border-collapse:collapse;width:100%}th,td{border-top:1px solid #ddd;padding:.35em .5em;"
+             "text-align:left;vertical-align:top}th{width:16em;font-weight:600}td.v{white-space:pre-wrap;"
+             "word-break:break-word}.api{color:#888;font-weight:normal;font-size:.8em}.id{font-family:ui-monospace,"
+             "monospace;word-break:break-all}.item{border:1px solid #ccc;border-radius:6px;padding:.5em 1em;"
+             "margin:1em 0}.todo{background:#fff3cd}.unset td{color:#888}.sub th{background:#f4f4f4}"
+             ".st{font-size:.75em;padding:.1em .5em;border-radius:4px;background:#eee;vertical-align:middle}"
+             ".st-create{background:#d1e7dd}.st-update{background:#cfe2ff}.st-refused,.st-incomplete{background:#f8d7da}"
+             ".plan{background:#f8f9fa;padding:.4em .8em;margin:.4em 0}code{word-break:break-all}"
+             ".hash{font-family:ui-monospace,monospace;word-break:break-all}")
+    return ("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; "
+            "script-src 'unsafe-inline'\">"
+            f"<title>Game Center review: {e(os.path.basename(path))}</title><style>{style}</style></head><body>"
+            f"<h1>Game Center review sheet</h1><p>File <code>{e(path)}</code></p>"
+            f"<p>To approve exactly this file, approve this hash (the write refuses any other):<br>"
+            f"<span class=\"hash\">{e(digest)}</span> <button type=\"button\" data-copy=\"{e(digest)}\">Copy</button></p>"
+            f"{ready}<ul>" + "".join(f"<li>{e(s)}</li>" for s in summary) + "</ul>"
+            "<p>Fields are in App Store Connect's form order. Images are not uploaded by the toolkit: add each "
+            "by hand. Nothing in App Store Connect is deleted, archived, or submitted by the toolkit.</p>"
+            + "".join(blocks) + f"<script>{script}</script></body></html>\n")
+
+
+def cmd_game_center_sheet(api, args):
+    _, digest, sections, incomplete = gc_check_file(args.file)
+    plans = gc_load_plans(args.plan, digest)
+    page = gc_sheet_html(args.file, digest, sections, incomplete, plans)
+    try:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(page)
+    except OSError as e:
+        raise Fail(f"Cannot write {args.out}: {e}", 1)
+    api.say(f"Wrote {args.out}")
+    api.say(f"sha256 {digest}" + (f" ({len(incomplete)} item(s) still have fields to confirm)" if incomplete else ""))
+    return 0
 
 
 # --- command line ----------------------------------------------------------
@@ -1065,9 +1617,25 @@ def build_parser():
             write=True, version=True)
     c.add_argument("--build", required=True, help="the build number you expect to be attached")
     for name, func in (("achievements", cmd_achievements), ("leaderboards", cmd_leaderboards)):
-        c = add(name, func, f"Create or update Game Center {name} from a JSON file (docs/asc.md has the format).",
-                write=True)
-        c.add_argument("--file", required=True)
+        c = add(name, func, f"Compare Game Center {name} in a definition file with App Store Connect (the plan); "
+                "with --yes and --approved-sha256, create or update them (docs/asc.md).", write=True)
+        c.add_argument("--file", required=True, help="the game's definition file (docs/asc.md has the format)")
+        c.add_argument("--only", metavar="ID", help="only the item with this vendorIdentifier")
+        c.add_argument("--approved-sha256", metavar="HASH",
+                       help="the hash printed on the approved review sheet; --yes refuses without it or on a mismatch")
+        c.add_argument("--plan-out", metavar="FILE", help="also write the plan as JSON, for game-center-sheet --plan")
+        c.add_argument("--status-file", help=STATUS_HELP)
+    c = add("game-center-validate", cmd_game_center_validate,
+            "Check a Game Center definition file, with no network. Exit 4: valid, but fields are still to confirm.",
+            app=False)
+    c.set_defaults(local=True)
+    c.add_argument("--file", required=True)
+    c = add("game-center-sheet", cmd_game_center_sheet,
+            "Render a Game Center definition file as a self-contained HTML review sheet, with no network.", app=False)
+    c.set_defaults(local=True)
+    c.add_argument("--file", required=True)
+    c.add_argument("--plan", action="append", metavar="FILE", help="a plan from --plan-out (one per kind; repeatable)")
+    c.add_argument("--out", required=True, help="the HTML file to write")
     return p
 
 
@@ -1077,7 +1645,9 @@ def main(argv=None, env=None, send=None, out=None):
     env = os.environ if env is None else env
     out = out or sys.stdout
     try:
-        if args.dry_run:
+        if getattr(args, "local", False):
+            api = Api(send=None, dry_run=False, out=out)  # reads only local files: no credentials, no network
+        elif args.dry_run:
             api = Api(send=None, dry_run=True, out=out)
         else:
             if send is None:
