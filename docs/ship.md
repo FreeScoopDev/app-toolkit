@@ -575,6 +575,7 @@ or `HEAD`; nothing is fetched). Then a `FLAG:` line for each of:
 | `live version X has no tag vX` | The tag was never pushed (or has another shape). Versions are compared as numbers, so a trailing `.0` is no difference: App Store Connect lists 3.4 for the version tagged `v3.4.0`, and neither this FLAG nor the "does not list" one below is raised for that |
 | `build N is newer than any tag` | An upload was never tagged. The build a tag shipped is the repo's build number at the tag's commit, or the build App Store Connect lists with that commit (Xcode Cloud builds), whichever is higher; with no `v<version>` tag at all, any build is flagged |
 | `tag vX names a version App Store Connect does not list` | A wrong tag, or a ship between its upload and `--prepare`'s `create-version` |
+| `tags vX and vX.0 name the same version` | Two or more tags name the same version number (such as `v3.4` and `v3.4.0`), on the same commit or not: all but one are mistakes. Raised from the tags alone, so `--offline` raises it too |
 | `the repo's build number N is below App Store Connect's highest M` | The next release PR's bump must go above M (after an Xcode Cloud fallback build) |
 | `the repo's build number N is not above App Store Connect's highest N, and no tag shipped it` | An untagged upload used the repo's number; when a tag did ship it, a `note:` line says so instead (the state right after every ship, which the next release PR's bump ends) |
 | `unfinished ship: the upload marker ... is left` | An upload was never tagged: `--verify-only` from a worktree at the commit it names |
@@ -684,7 +685,7 @@ early-exit check.
 repos with bare origins: a clean Xcode app and a clean Godot app flag
 nothing; each FLAG has a case that raises it; versions and builds compare
 as numbers (v1.22 above v1.9.0, build 10 above 9), and a trailing `.0` is
-no difference (a version listed without the `.0` its tag has flags nothing; a different patch number still does); only the iOS rows of
+no difference (a version listed without the `.0` its tag has flags nothing; a different patch number still does; two tags that differ only in a trailing `.0` are flagged, on one commit or two, and with `--offline`); only the iOS rows of
 `asc.py versions` count; a clone that has not fetched a tag another clone
 pushed gets a `FETCH` line, no FLAG, and exit 3, and flags nothing once
 fetched; `asc.py`'s message is withheld when the key cannot be loaded; an Xcode Cloud app's tags

@@ -335,6 +335,36 @@ if [[ $CODE -eq 1 ]] && grep -q '^  FLAG: live version 2.1.1 has no tag v2.1.1' 
   ok "ship-status still tells 2.1.1 from v2.1.0"
 else bad "ship-status trailing zero, different version (exit $CODE): $OUT"; fi
 
+# --- Two tags for one version: v3.4 and v3.4.0 are the same number --------------------------
+# Either would pass as "the tag for 3.4", so the pair itself is flagged:
+# on one commit, on two commits, and with --offline (it needs only the tags).
+make_repo "$T/twin" Twins xcode com.example.twins
+set_build "$T/twin" xcode 3.3.0 50; commit "$T/twin" one; git -C "$T/twin" tag v3.3.0; git -C "$T/twin" tag v3.3.1
+set_build "$T/twin" xcode 3.4.0 51; commit "$T/twin" two; git -C "$T/twin" tag v3.4.0; git -C "$T/twin" tag v3.4; push "$T/twin"
+versions com.example.twins "3.4 READY_FOR_DISTRIBUTION" "3.3.1 REPLACED_WITH_NEW_VERSION" "3.3 REPLACED_WITH_NEW_VERSION"
+builds com.example.twins "51 VALID" "50 VALID"
+run "$T/twin"
+if [[ $CODE -eq 1 ]] && grep -q '^  FLAG: tags v3.4 and v3.4.0 name the same version (.*), on the same commit' <<<"$OUT" \
+   && [[ $(grep -c 'FLAG' <<<"$OUT") -eq 1 ]]; then
+  ok "ship-status flags two tags that name one version (v3.4 and v3.4.0), and not v3.3.0 beside v3.3.1"
+else bad "ship-status twin tags (exit $CODE): $OUT"; fi
+git -C "$T/twin" tag -d v3.4 >/dev/null; git -C "$T/twin" push -q origin :refs/tags/v3.4
+git -C "$T/twin" tag v3.4 HEAD~1; push "$T/twin"
+run "$T/twin"
+if [[ $CODE -eq 1 ]] && grep -q '^  FLAG: tags v3.4 and v3.4.0 name the same version (.*), on different commits' <<<"$OUT"; then
+  ok "ship-status says when the two tags are on different commits"
+else bad "ship-status twin tags, two commits (exit $CODE): $OUT"; fi
+git -C "$T/twin" tag v3.4.0.0; push "$T/twin"
+run "$T/twin"
+if [[ $CODE -eq 1 ]] && grep -q '^  FLAG: tags v3.4, v3.4.0, and v3.4.0.0 name the same version (.*), not all on one commit' <<<"$OUT"; then
+  ok "ship-status names all three tags of one version, and says they are not all on one commit"
+else bad "ship-status three tags for one version (exit $CODE): $OUT"; fi
+git -C "$T/twin" tag -d v3.4.0.0 >/dev/null; git -C "$T/twin" push -q origin :refs/tags/v3.4.0.0
+run "$T/twin" --offline
+if [[ $CODE -eq 1 ]] && grep -q '^  FLAG: tags v3.4 and v3.4.0 name the same version (local tags), on different commits' <<<"$OUT"; then
+  ok "ship-status --offline flags the two tags too"
+else bad "ship-status twin tags, offline (exit $CODE): $OUT"; fi
+
 # --- Only iOS versions count: a macOS version in the table is not the live one ---------------
 make_repo "$T/plat" Platforms xcode com.example.plat
 set_build "$T/plat" xcode 2.0 20; commit "$T/plat" one; git -C "$T/plat" tag v2.0; push "$T/plat"

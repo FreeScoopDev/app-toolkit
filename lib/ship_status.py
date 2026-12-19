@@ -364,6 +364,19 @@ def app_block(entry, offline):
     else:
         out.append(f"  newest tag: none ({where})")
 
+    # Two tags for one version (v3.4 and v3.4.0 are the same number): one of
+    # them is a mistake, and every check below would accept either.
+    same = {}
+    for t in tags:
+        same.setdefault(vt(t[1:]), []).append(t)
+    for group in sorted((sorted(g) for g in same.values() if len(g) > 1), key=lambda g: vt(g[0][1:])):
+        commits = {tags[t] for t in group}
+        names = " and ".join(group) if len(group) == 2 else f"{', '.join(group[:-1])}, and {group[-1]}"
+        flags.append(f"tags {names} name the same version ({where}), "
+                     + ("on the same commit" if len(commits) == 1 else
+                        "on different commits" if len(commits) == len(group) else "not all on one commit")
+                     + ": one version, one tag; delete the one that was not meant")
+
     # Tags come from origin, but a tag's build number is read from the local
     # clone: a tag pushed from elsewhere and not fetched yet would raise false
     # FLAGs. Such tags skip every check that needs their commit.
