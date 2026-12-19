@@ -371,8 +371,10 @@ def app_block(entry, offline):
         same.setdefault(vt(t[1:]), []).append(t)
     for group in sorted((sorted(g) for g in same.values() if len(g) > 1), key=lambda g: vt(g[0][1:])):
         commits = {tags[t] for t in group}
-        flags.append(f"tags {' and '.join(group)} name the same version ({where}), on "
-                     + ("the same commit" if len(commits) == 1 else "different commits")
+        names = " and ".join(group) if len(group) == 2 else f"{', '.join(group[:-1])}, and {group[-1]}"
+        flags.append(f"tags {names} name the same version ({where}), "
+                     + ("on the same commit" if len(commits) == 1 else
+                        "on different commits" if len(commits) == len(group) else "not all on one commit")
                      + ": one version, one tag; delete the one that was not meant")
 
     # Tags come from origin, but a tag's build number is read from the local

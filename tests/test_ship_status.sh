@@ -354,6 +354,12 @@ run "$T/twin"
 if [[ $CODE -eq 1 ]] && grep -q '^  FLAG: tags v3.4 and v3.4.0 name the same version (.*), on different commits' <<<"$OUT"; then
   ok "ship-status says when the two tags are on different commits"
 else bad "ship-status twin tags, two commits (exit $CODE): $OUT"; fi
+git -C "$T/twin" tag v3.4.0.0; push "$T/twin"
+run "$T/twin"
+if [[ $CODE -eq 1 ]] && grep -q '^  FLAG: tags v3.4, v3.4.0, and v3.4.0.0 name the same version (.*), not all on one commit' <<<"$OUT"; then
+  ok "ship-status names all three tags of one version, and says they are not all on one commit"
+else bad "ship-status three tags for one version (exit $CODE): $OUT"; fi
+git -C "$T/twin" tag -d v3.4.0.0 >/dev/null; git -C "$T/twin" push -q origin :refs/tags/v3.4.0.0
 run "$T/twin" --offline
 if [[ $CODE -eq 1 ]] && grep -q '^  FLAG: tags v3.4 and v3.4.0 name the same version (local tags), on different commits' <<<"$OUT"; then
   ok "ship-status --offline flags the two tags too"
