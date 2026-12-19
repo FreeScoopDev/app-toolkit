@@ -301,14 +301,17 @@ Then, without further questions:
    preflight checks, such as the QA pre-pass, again on that commit), builds
    once, uploads, waits until the build is `VALID`, pushes the tag, then
    creates the version, sets What's New, attaches the build, and sets What
-   to Test from the merged Ship Card. **Until `docs/asc.md` records a step
-   as run live, its first live use is made one step at a time**, each
-   result read before the next: first `bin/ship.sh <repo>` with no
-   `--prepare` (the upload, verify, and tag), then
-   `bin/ship.sh <repo> --prepare-only --step <step>` for `create-version`,
-   `whats-new`, `attach-build`, and `what-to-test`, in that order. After
-   each first live success Claude records it in `docs/asc.md` (a toolkit
-   PR).
+   to Test from the merged Ship Card. Every one of those steps has run live
+   and passed (`docs/asc.md` has the table; a Swift app, 2026-12-18; a
+   Godot app's build has not gone through a real ship yet), each by itself:
+   `bin/ship.sh <repo>` with no `--prepare` (the upload, verify, and tag),
+   then `bin/ship.sh <repo> --prepare-only --step <step>` for
+   `create-version`, `whats-new`, `attach-build`, and `what-to-test`, in
+   that order. **`--prepare` as one run has not been made yet: the first
+   time, Claude reads the whole output before telling Joe anything is
+   done**, and after a failure finishes with `--prepare-only --step`. A
+   step `docs/asc.md` still marks "not yet" is run by itself the same way,
+   and recorded there after its first live success (a toolkit PR).
 3. Confirms to Joe what is uploaded and filled in: version, build, commit,
    tag, What's New and What to Test set, build attached, with the direct
    link to the version page that the run printed, and the QA pre-pass

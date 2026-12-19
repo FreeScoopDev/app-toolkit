@@ -5,16 +5,16 @@ Takes the release PR's merge commit to a processed TestFlight build and a
 says "ship it". It never submits for review: that stays Joe's click.
 
 **Status: slices 1 to 4: the Godot backend, the prepare stage, the Xcode
-backend (native Swift apps; PlowR first, Wockett once PlowR has shipped this
-way), and one release process for every app (PROCESS.md, "Shipping a
+backend (native Swift apps), and one release process for every app (PROCESS.md, "Shipping a
 version"), with `bin/ship-status.sh` below.** The Xcode backend's first real
 run, a `--rehearse` of a Swift app on 2026-12-16, passed preflight (the QA
 pre-pass included), the unit tests, the archive, and the export; nothing was
-uploaded. No upload through `bin/ship.sh` has run live yet, for any app,
-and none of the prepare stage's `asc.py` writes has (`docs/asc.md`), so the
-first live use of each is made one at a time on a real release, with its
-output read before the next: the upload as a run without `--prepare`, then
-each write as `--prepare-only --step <write>`. An app with no `ship` section
+uploaded. The first real release through `bin/ship.sh` (a Swift app,
+2026-12-18) then ran every step live, one at a time, each result read
+before the next, and each passed: the upload, verify, and tag as a run
+without `--prepare`, then each of the prepare stage's four `asc.py` writes
+as `--prepare-only --step <write>` (`docs/asc.md` has the table).
+`--prepare` as one run has not been made yet. An app with no `ship` section
 still ships through Xcode Cloud Release Flow (PROCESS.md says how).
 
 **Known shortfalls, accepted.** `bin/ship-status.sh` cannot read Notion: it
@@ -105,8 +105,8 @@ preflight is `--verify-only`'s without the upload marker, plus: App Store
 Connect lists the build exactly once and as `VALID`, and `v<version>` on
 `origin` points at HEAD. It skips tests, build, export, upload, verify, and
 tag. `--step create-version|whats-new|attach-build|what-to-test` runs exactly one write:
-the way each write's first live run is made, one at a time, output read in
-between.
+the way each write's first live run was made (2026-12-18), one at a time,
+output read in between, and the way to redo one write by itself.
 
 **Where the text comes from.** Only the merged release PR's Ship Card, which
 Joe approved by merging it. Preflight (of `--prepare` and `--prepare-only`)
@@ -303,9 +303,12 @@ and no other tag is ever touched.
 `~/.config/asc/config.json`; `docs/asc.md`), inside `lib/ship.py` only. The
 values are passed to altool as arguments and never printed: altool's output
 is shown with the key ID, issuer ID, key path, and key contents replaced by
-`[redacted]`. Whether the App Manager key may upload builds is still open
-(the spec's open items); if altool refuses it, Joe makes a key with the role
-Apple's message names.
+`[redacted]`. An App Manager key may upload builds: the first live upload
+(2026-12-18) was made with one. altool printed an ERROR line on that
+successful upload, `Failed to create URL for
+'CDUploaderStateInfoResumeFilePath'`; it is harmless (`docs/asc.md`), and
+the verify stage, which waits for the build to read `VALID`, is what says
+the upload worked.
 
 ## The Godot backend (`lib/ship-godot.sh`)
 
@@ -569,7 +572,7 @@ or `HEAD`; nothing is fetched). Then a `FLAG:` line for each of:
 
 | FLAG | Means |
 | --- | --- |
-| `live version X has no tag vX` | The tag was never pushed (or has another shape) |
+| `live version X has no tag vX` | The tag was never pushed (or has another shape). Versions are compared as numbers, so a trailing `.0` is no difference: App Store Connect lists 3.4 for the version tagged `v3.4.0`, and neither this FLAG nor the "does not list" one below is raised for that |
 | `build N is newer than any tag` | An upload was never tagged. The build a tag shipped is the repo's build number at the tag's commit, or the build App Store Connect lists with that commit (Xcode Cloud builds), whichever is higher; with no `v<version>` tag at all, any build is flagged |
 | `tag vX names a version App Store Connect does not list` | A wrong tag, or a ship between its upload and `--prepare`'s `create-version` |
 | `the repo's build number N is below App Store Connect's highest M` | The next release PR's bump must go above M (after an Xcode Cloud fallback build) |
@@ -680,7 +683,8 @@ early-exit check.
 `bin/ship-status.sh` against a fake `asc.py` that logs every call and temp
 repos with bare origins: a clean Xcode app and a clean Godot app flag
 nothing; each FLAG has a case that raises it; versions and builds compare
-as numbers (v1.22 above v1.9.0, build 10 above 9); only the iOS rows of
+as numbers (v1.22 above v1.9.0, build 10 above 9), and a trailing `.0` is
+no difference (a version listed without the `.0` its tag has flags nothing; a different patch number still does); only the iOS rows of
 `asc.py versions` count; a clone that has not fetched a tag another clone
 pushed gets a `FETCH` line, no FLAG, and exit 3, and flags nothing once
 fetched; `asc.py`'s message is withheld when the key cannot be loaded; an Xcode Cloud app's tags

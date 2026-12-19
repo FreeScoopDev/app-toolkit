@@ -385,11 +385,14 @@ def app_block(entry, offline):
         return max(known, key=vt) if known else None
 
     if versions is not None:
-        listed = {v for v, _ in versions}
-        if live and f"v{live[0]}" not in tags:
+        # Compared as version numbers, not text: App Store Connect drops a
+        # trailing .0 (it lists 3.4 for the version tagged v3.4.0).
+        listed = {vt(v) for v, _ in versions} - {None}
+        tagged_versions = {vt(t[1:]) for t in tags}
+        if live and vt(live[0]) not in tagged_versions:
             flags.append(f"live version {live[0]} has no tag v{live[0]} ({where})")
         for t in sorted(tags, key=lambda t: vt(t[1:])):
-            if t[1:] not in listed:
+            if vt(t[1:]) not in listed:
                 flags.append(f"tag {t} names a version App Store Connect does not list (normal only between "
                              "an upload and --prepare's create-version; otherwise a wrong tag)")
     if builds and not missing:
