@@ -5,32 +5,48 @@ Joe does by hand: read builds and versions, paste What's New, attach the
 build, set TestFlight's What to Test, start Release Flow, submit, and enter
 Game Center items.
 
-**Status: the read-only commands work; no write has run yet.** On 2026-12-09
-`apps`, `versions`, `builds`, `whats-new` and `testflight-feedback` ran
-against Apple with an App Manager team key. Every write was checked against
-Apple's API documentation and the tests check the requests it builds, but the
-first live run of each write is still a test. Use `--dry-run` first.
+**Status: the read-only commands work, and so do the upload and the four
+writes a release uses.** On 2026-12-09 `apps`, `versions`, `builds`,
+`whats-new` and `testflight-feedback` ran against Apple with an App Manager
+team key. On 2026-12-18 the first real release through `bin/ship.sh` (a Swift
+app) ran every step live, one at a time, each result read before the next,
+and each passed: the upload, verify, and tag, then `create-version`,
+`set-whats-new`, `attach-build`, and `set-what-to-test`. The writes in the
+table below still marked "not yet" were checked against Apple's API
+documentation and the tests check the requests they build, but the first
+live run of each is still a test. Use `--dry-run` first.
 
 Which writes have run live (update this list after each first live run):
 
 | Write | Run live | Called by `bin/ship.sh --prepare` |
 | --- | --- | --- |
-| `create-version` | not yet | yes (`--step create-version`) |
-| `set-whats-new` | not yet | yes (`--step whats-new`) |
-| `attach-build` | not yet | yes (`--step attach-build`) |
-| `set-what-to-test` | not yet | yes (`--step what-to-test`) |
-| the upload (`bin/ship.sh`'s upload stage, `xcrun altool` with this key; not an `asc.py` command) | not yet | no: a run without `--prepare` is its first live use |
+| `create-version` | 2026-12-18, as `--prepare-only --step create-version` | yes (`--step create-version`) |
+| `set-whats-new` | 2026-12-18, as `--prepare-only --step whats-new` | yes (`--step whats-new`) |
+| `attach-build` | 2026-12-18, as `--prepare-only --step attach-build` | yes (`--step attach-build`) |
+| `set-what-to-test` | 2026-12-18, as `--prepare-only --step what-to-test` | yes (`--step what-to-test`) |
+| the upload (`bin/ship.sh`'s upload stage, `xcrun altool` with this key; not an `asc.py` command) | 2026-12-18, as `bin/ship.sh` with no `--prepare`: uploaded, verified `VALID`, tagged | no: it comes before the prepare stage |
 | `set-promo-text` | not yet | no |
 | `start-build` | not yet | no |
 | `submit` | not yet | never: submitting is Joe's click |
 | `achievements`, `leaderboards` | not yet (the plan, which only reads, ran live 2026-12-17) | no |
 
 The read `what-to-test` came later than the 2026-12-09 run and has not run
-live either.
+live by itself (`set-what-to-test` reads the same list before it writes,
+and that ran).
 
-Each write's first live run is made on a real release, one at a time, with
-its output read before the next: `bin/ship.sh <repo> --prepare-only --step
-<step>` (`docs/ship.md`).
+The five rows dated 2026-12-18 were each run by themselves, in that order,
+so `bin/ship.sh <repo> --prepare` as one run (upload through What to Test
+without a stop) is the next first: every step in it has passed, the run as a
+whole has not been made. A write still marked "not yet" gets its first live
+run the same way those did: by itself, on a real release, its output read
+before anything else (`docs/ship.md`).
+
+**A successful upload prints an ERROR line.** altool prints `Failed to
+create URL for 'CDUploaderStateInfoResumeFilePath'` during an upload that
+then succeeds (seen 2026-12-18). It is harmless: the upload went through
+and the build processed. What says an upload worked is altool's exit code
+and, after it, the build reading `VALID` in `asc.py builds`, which
+`bin/ship.sh` waits for before it tags.
 
 ## One-time setup (Joe)
 
@@ -366,10 +382,13 @@ open: the inline `${new-version}` id used when creating a Game Center item
 example); whether App Store Connect hands a score range back as a number,
 as documented, or as text (both compare equal here); whether an App Manager team key may start an Xcode Cloud build and
 read TestFlight feedback (Apple's role table covers the website, not the
-API); whether promotional text can be changed through the API on a live
-version (the website allows it); and whether a newly processed build already
-has a What to Test localization (if it has none, `set-what-to-test` needs
-`--locale`, which `bin/ship.sh` passes from `ship.locale`).
+API); and whether promotional text can be changed through the API on a live
+version (the website allows it).
+
+Answered by the first live release (2026-12-18), once each: an App Manager
+team key may upload a build with altool, and a newly processed build already
+had one What to Test localization, so `set-what-to-test` needed no
+`--locale` (if a build ever has none, `bin/ship.sh` passes `ship.locale`).
 
 ## How "Shipping a version" uses it
 

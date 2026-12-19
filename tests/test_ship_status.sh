@@ -312,6 +312,29 @@ if [[ $CODE -eq 0 ]] && ! grep -q 'FLAG\|ERROR' <<<"$OUT" \
   ok "ship-status compares versions (1.22 above 1.9.0) and builds (10 above 9) as numbers"
 else bad "ship-status numeric order (exit $CODE): $OUT"; fi
 
+# --- A trailing .0 is the same version: App Store Connect lists 2.1 for v2.1.0 --------------
+# App Store Connect drops a trailing .0 from a version (and a tag may have
+# dropped one the other way). Neither is a live version without a tag, or a
+# tag naming a version that is not listed. 2.1 and 2.1.1 stay different.
+make_repo "$T/zero" Zeros xcode com.example.zeros
+set_build "$T/zero" xcode 2.0.0 40; commit "$T/zero" one; git -C "$T/zero" tag v2.0
+set_build "$T/zero" xcode 2.1.0 41; commit "$T/zero" two; git -C "$T/zero" tag v2.1.0; push "$T/zero"
+versions com.example.zeros "2.1 READY_FOR_DISTRIBUTION" "2.0.0 REPLACED_WITH_NEW_VERSION"
+builds com.example.zeros "41 VALID" "40 VALID"
+run "$T/zero"
+if [[ $CODE -eq 0 ]] && ! grep -q 'FLAG\|ERROR' <<<"$OUT" \
+   && grep -q '^  live: 2.1 (READY_FOR_DISTRIBUTION)$' <<<"$OUT" \
+   && grep -q '^  newest tag: v2.1.0 on ' <<<"$OUT"; then
+  ok "ship-status treats 2.1 and v2.1.0 (and 2.0.0 and v2.0) as the same version"
+else bad "ship-status trailing zero (exit $CODE): $OUT"; fi
+versions com.example.zeros "2.1.1 READY_FOR_DISTRIBUTION" "2.0.0 REPLACED_WITH_NEW_VERSION"
+run "$T/zero"
+if [[ $CODE -eq 1 ]] && grep -q '^  FLAG: live version 2.1.1 has no tag v2.1.1' <<<"$OUT" \
+   && grep -q '^  FLAG: tag v2.1.0 names a version App Store Connect does not list' <<<"$OUT" \
+   && ! grep -q 'tag v2.0 names' <<<"$OUT"; then
+  ok "ship-status still tells 2.1.1 from v2.1.0"
+else bad "ship-status trailing zero, different version (exit $CODE): $OUT"; fi
+
 # --- Only iOS versions count: a macOS version in the table is not the live one ---------------
 make_repo "$T/plat" Platforms xcode com.example.plat
 set_build "$T/plat" xcode 2.0 20; commit "$T/plat" one; git -C "$T/plat" tag v2.0; push "$T/plat"
