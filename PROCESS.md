@@ -302,7 +302,8 @@ Then, without further questions:
    once, uploads, waits until the build is `VALID`, pushes the tag, then
    creates the version, sets What's New, attaches the build, and sets What
    to Test from the merged Ship Card. Every one of those steps has run live
-   and passed (`docs/asc.md` has the table, 2026-12-18), each by itself:
+   and passed (`docs/asc.md` has the table; a Swift app, 2026-12-18; a
+   Godot app's build has not gone through a real ship yet), each by itself:
    `bin/ship.sh <repo>` with no `--prepare` (the upload, verify, and tag),
    then `bin/ship.sh <repo> --prepare-only --step <step>` for
    `create-version`, `whats-new`, `attach-build`, and `what-to-test`, in

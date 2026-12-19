@@ -7,7 +7,7 @@ Game Center items.
 
 **Status: the read-only commands work, and so do the upload and the four
 writes a release uses.** On 2026-12-09 `apps`, `versions`, `builds`,
-`whats-new` and `testflight-feedback` ran against Apple with an App Manager
+`whats-new`, and `testflight-feedback` ran against Apple with an App Manager
 team key. On 2026-12-18 the first real release through `bin/ship.sh` (a Swift
 app) ran every step live, one at a time, each result read before the next,
 and each passed: the upload, verify, and tag, then `create-version`,
@@ -380,9 +380,9 @@ Unproven until a first live run, because Apple's documentation leaves them
 open: the inline `${new-version}` id used when creating a Game Center item
 (the schema requires a version to be created with the item and shows no
 example); whether App Store Connect hands a score range back as a number,
-as documented, or as text (both compare equal here); whether an App Manager team key may start an Xcode Cloud build and
-read TestFlight feedback (Apple's role table covers the website, not the
-API); and whether promotional text can be changed through the API on a live
+as documented, or as text (both compare equal here); whether an App Manager team key may start an Xcode Cloud build
+(Apple's role table covers the website, not the API; it may read TestFlight
+feedback, which ran on 2026-12-09); and whether promotional text can be changed through the API on a live
 version (the website allows it).
 
 Answered by the first live release (2026-12-18), once each: an App Manager
