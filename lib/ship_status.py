@@ -386,7 +386,7 @@ def app_block(entry, offline):
 
     if versions is not None:
         # Compared as version numbers, not text: App Store Connect drops a
-        # trailing .0 (it lists 2.1 for the version tagged v2.1.0).
+        # trailing .0 (it lists 3.4 for the version tagged v3.4.0).
         listed = {vt(v) for v, _ in versions} - {None}
         tagged_versions = {vt(t[1:]) for t in tags}
         if live and vt(live[0]) not in tagged_versions:

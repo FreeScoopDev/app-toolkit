@@ -129,7 +129,9 @@ A new app ships the way PROCESS.md's "Shipping a version" describes, through
 5. Adds the repo to Claude's `bin/ship-status.sh` list
    (`~/.config/app-toolkit/ship-status`, outside every repo).
 
-The first real upload and the first App Store Connect writes then follow
-PROCESS.md: one step at a time until `docs/asc.md` records each as run.
+The first real ship then follows PROCESS.md ("Shipping a version", step 2):
+a step `docs/asc.md` still marks "not yet" is run by itself, and the first
+`--prepare` made as one run is read in full before anything is reported
+done.
 
 From then on the app runs on `PROCESS.md`, like the others.

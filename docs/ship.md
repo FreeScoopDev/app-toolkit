@@ -5,8 +5,7 @@ Takes the release PR's merge commit to a processed TestFlight build and a
 says "ship it". It never submits for review: that stays Joe's click.
 
 **Status: slices 1 to 4: the Godot backend, the prepare stage, the Xcode
-backend (native Swift apps; PlowR first, Wockett once PlowR has shipped this
-way), and one release process for every app (PROCESS.md, "Shipping a
+backend (native Swift apps), and one release process for every app (PROCESS.md, "Shipping a
 version"), with `bin/ship-status.sh` below.** The Xcode backend's first real
 run, a `--rehearse` of a Swift app on 2026-12-16, passed preflight (the QA
 pre-pass included), the unit tests, the archive, and the export; nothing was
@@ -573,7 +572,7 @@ or `HEAD`; nothing is fetched). Then a `FLAG:` line for each of:
 
 | FLAG | Means |
 | --- | --- |
-| `live version X has no tag vX` | The tag was never pushed (or has another shape). Versions are compared as numbers, so a trailing `.0` is no difference: App Store Connect lists 2.1 for the version tagged `v2.1.0`, and neither this FLAG nor the "does not list" one below is raised for that |
+| `live version X has no tag vX` | The tag was never pushed (or has another shape). Versions are compared as numbers, so a trailing `.0` is no difference: App Store Connect lists 3.4 for the version tagged `v3.4.0`, and neither this FLAG nor the "does not list" one below is raised for that |
 | `build N is newer than any tag` | An upload was never tagged. The build a tag shipped is the repo's build number at the tag's commit, or the build App Store Connect lists with that commit (Xcode Cloud builds), whichever is higher; with no `v<version>` tag at all, any build is flagged |
 | `tag vX names a version App Store Connect does not list` | A wrong tag, or a ship between its upload and `--prepare`'s `create-version` |
 | `the repo's build number N is below App Store Connect's highest M` | The next release PR's bump must go above M (after an Xcode Cloud fallback build) |
@@ -685,7 +684,7 @@ early-exit check.
 repos with bare origins: a clean Xcode app and a clean Godot app flag
 nothing; each FLAG has a case that raises it; versions and builds compare
 as numbers (v1.22 above v1.9.0, build 10 above 9), and a trailing `.0` is
-no difference (2.1 listed for `v2.1.0` flags nothing; 2.1.1 still does); only the iOS rows of
+no difference (a version listed without the `.0` its tag has flags nothing; a different patch number still does); only the iOS rows of
 `asc.py versions` count; a clone that has not fetched a tag another clone
 pushed gets a `FETCH` line, no FLAG, and exit 3, and flags nothing once
 fetched; `asc.py`'s message is withheld when the key cannot be loaded; an Xcode Cloud app's tags
