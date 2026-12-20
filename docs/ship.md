@@ -344,8 +344,9 @@ In the scratch copy, never in the repo:
    `ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES`: every configuration that
    sets `ASSETCATALOG_COMPILER_APPICON_NAME` lists the same alternate names,
    and each name has `<exportName>/Images.xcassets/<name>.appiconset/Contents.json`
-   with a `1024x1024` image whose file exists and has no alpha channel
-   (`lib/ship.py godot-alt-icons`; the project file is parsed, so it must be
+   with a `1024x1024` image with no appearance whose file exists and has no
+   alpha channel (dark and tinted ones may be transparent;
+   `lib/ship.py godot-alt-icons`; the project file is parsed, so it must be
    a well-formed `project.pbxproj`).
 6. `xcodebuild archive`, Release, generic iOS device, automatic signing with
    `ship.teamId`, `-allowProvisioningUpdates` (the Xcode account signs; the
@@ -469,7 +470,7 @@ every exit; must print nothing and never fail). The Godot backend defines none o
 | `ITSAppUsesNonExemptEncryption` NO in the exported `Info.plist` | NO in the build setting and/or the `Info.plist` file (one must be there); NO in the `.ipa`'s `Info.plist` |
 | Privacy manifest: tracking off, no collected data, the engine's three reasons | One manifest in the app target, readable, a reason for each API it lists; present in the `.ipa`. Tracking and collected data are the app's own to declare (PlowR declares location), and the engine's reasons are Godot's |
 | 1024 icon without alpha | The icon set's 1024 image with no appearance has no alpha |
-| Alternate app icons (only when the project sets them): each set has a 1024 image without alpha, every configuration lists the same names, the archive's `Info.plist` lists them | Not checked yet |
+| Alternate app icons (only when the project sets them): each set has a 1024 image with no appearance and without alpha, every configuration lists the same names, the archive's `Info.plist` lists them | Not checked yet |
 | No test files in the `.pck` | No `.xctest` bundle in the `.ipa` (Swift tests are separate bundles, never in the app's files) |
 | `min_ios_version` at least `minIOS`; with the shop on, every deployment target equals it | Does not apply: the floor protected Godot's prebuilt engine and purchase plugin; a native project's deployment target is compiled against, so a call it does not allow fails the build |
 | Purchase plugin built and linked with the shop on, absent with it off; shop file readable | Does not apply: StoreKit is called from the app's own code; there is no plugin to add or leave out |
@@ -682,10 +683,14 @@ on a dirty tree, a preflight check, failing tests, a build check, and an
 flag beside it; `afterExport` is read into the config (and a malformed one
 refused), runs once in the scratch copy after the export with both
 variables, before the checks (which see its edits) and the archive, and a
-failing one stops the run before `xcodebuild`; two alternate icon sets pass,
-and a missing set, a missing image, an icon with alpha, configurations that
-list different icons, and an archive whose `Info.plist` lacks one each stop
-the run, while a project without the setting reports nothing; the privacy check runs on a real Godot 4.7 export's manifest
+failing one stops the run before `xcodebuild`; two alternate icon sets pass
+(also with a transparent dark variant), and a missing set, a missing image,
+an icon with alpha, a set with only a dark image, configurations that list
+different icons, and an archive whose `Info.plist` lacks one each stop the
+run, while a project without the setting reports nothing; `godot-alt-icons`
+refuses a name that is not an icon set name, a configuration without the
+names, a 512 px image, an empty setting, and a project with no
+`ASSETCATALOG_COMPILER_APPICON_NAME`; the privacy check runs on a real Godot 4.7 export's manifest
 (`tests/fixtures/`) and on copies missing each required reason; the tag, lock, and cleanup cases run for
 real against the temp repo; the prepare cases (a fake `asc.py` that keeps
 versions, text, and attached builds and writes `--status-file`, and a fake

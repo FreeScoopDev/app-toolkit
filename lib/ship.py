@@ -1101,9 +1101,12 @@ def cmd_godot_alt_icons(xcode_dir, name):
             images = json.loads((iconset / "Contents.json").read_text(encoding="utf-8")).get("images", [])
         except (OSError, ValueError, AttributeError) as e:
             raise Fail(f"the alternate icon {n} has no readable {n}.appiconset/Contents.json ({e})", 1)
-        big = [i for i in images if isinstance(i, dict) and i.get("size") == "1024x1024" and i.get("filename")]
+        # As for the primary icon: the image with no appearance must have no
+        # alpha; the dark and tinted ones may be transparent.
+        big = [i for i in images if isinstance(i, dict) and i.get("size") == "1024x1024" and not i.get("appearances")
+               and i.get("filename")]
         if not big:
-            raise Fail(f"the alternate icon {n} has no 1024x1024 image in {n}.appiconset", 1)
+            raise Fail(f"the alternate icon {n} has no 1024x1024 image with no appearance in {n}.appiconset", 1)
         for image in big:
             path = iconset / image["filename"]
             if not path.is_file():
