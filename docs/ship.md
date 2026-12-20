@@ -321,7 +321,13 @@ In the scratch copy, never in the repo:
 3. Adds `ship.godot.editorPlugins` to `project.godot`'s enabled list, then
    reads both files back.
 4. `godot --headless --import`, then `--export-release <preset>`, which
-   writes the Xcode project.
+   writes the Xcode project. Then runs `ship.godot.afterExport`, each command
+   from the copy's root with `SHIP_XCODE_DIR` (the folder holding
+   `<exportName>.xcodeproj` and `<exportName>/`) and `SHIP_EXPORT_NAME`
+   (`exportName`) set: the app's own edits to the exported project, such as
+   alternate app icons, which Godot's export cannot add. A command that fails
+   stops the run before anything is archived. The checks in step 5 see the
+   edited project.
 5. Checks the exported project: `MARKETING_VERSION` and
    `CURRENT_PROJECT_VERSION` match the source; every `requiredInProject`
    entry is linked (Game Center); with the shop on, every
@@ -333,10 +339,23 @@ In the scratch copy, never in the repo:
    system boot time `35F9.1`, disk space `E174.1`); the 1024 icon exists,
    is 1024x1024, and has no alpha channel (read from the PNG header, so it
    runs anywhere); the `.pck` exists and holds none of `packForbidden` (GUT's
-   `addons/gut/GutScene` always, plus the app's own).
+   `addons/gut/GutScene` always, plus the app's own). **Alternate app
+   icons**, only when the project sets
+   `ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES`: every configuration that
+   sets `ASSETCATALOG_COMPILER_APPICON_NAME` lists the same alternate names,
+   and each name has `<exportName>/Images.xcassets/<name>.appiconset/Contents.json`
+   with a `1024x1024` image with no appearance whose file exists and has no
+   alpha channel (dark and tinted ones may be transparent;
+   `lib/ship.py godot-alt-icons`; the project file is parsed, so it must be
+   a well-formed `project.pbxproj`).
 6. `xcodebuild archive`, Release, generic iOS device, automatic signing with
    `ship.teamId`, `-allowProvisioningUpdates` (the Xcode account signs; the
-   API key only uploads).
+   API key only uploads). With alternate icons, the archived app's
+   `Info.plist` (binary or XML, read with Python's `plistlib`) must list
+   every one under `CFBundleIcons` → `CFBundleAlternateIcons`, or the run
+   stops: "the archive does not include the alternate icon X"
+   (`lib/ship.py archive-alt-icons`). App Store Connect's product page
+   optimization can only test icons the binary carries.
 
 The version is `application/config/version` in `project.godot`; the build is
 the preset's `application/version`, a whole number; the preset's
@@ -451,10 +470,11 @@ every exit; must print nothing and never fail). The Godot backend defines none o
 | `ITSAppUsesNonExemptEncryption` NO in the exported `Info.plist` | NO in the build setting and/or the `Info.plist` file (one must be there); NO in the `.ipa`'s `Info.plist` |
 | Privacy manifest: tracking off, no collected data, the engine's three reasons | One manifest in the app target, readable, a reason for each API it lists; present in the `.ipa`. Tracking and collected data are the app's own to declare (PlowR declares location), and the engine's reasons are Godot's |
 | 1024 icon without alpha | The icon set's 1024 image with no appearance has no alpha |
+| Alternate app icons (only when the project sets them): each set has a 1024 image with no appearance and without alpha, every configuration lists the same names, the archive's `Info.plist` lists them | Not checked yet |
 | No test files in the `.pck` | No `.xctest` bundle in the `.ipa` (Swift tests are separate bundles, never in the app's files) |
 | `min_ios_version` at least `minIOS`; with the shop on, every deployment target equals it | Does not apply: the floor protected Godot's prebuilt engine and purchase plugin; a native project's deployment target is compiled against, so a call it does not allow fails the build |
 | Purchase plugin built and linked with the shop on, absent with it off; shop file readable | Does not apply: StoreKit is called from the app's own code; there is no plugin to add or leave out |
-| `requiredInProject` (Game Center linked), editor plugins, `prepare` commands | Does not apply: the project links what its code imports; nothing is generated before the archive. `ship.xcode.preflight` is the place for an app's own checks |
+| `requiredInProject` (Game Center linked), editor plugins, `prepare` and `afterExport` commands | Does not apply: the project links what its code imports; nothing is generated before the archive. `ship.xcode.preflight` is the place for an app's own checks |
 | Godot export made the `.xcodeproj` and `.pck` | The archive is made (`xcodebuild archive` succeeded and the `.xcarchive` exists) |
 
 ## `app.json` keys
@@ -476,6 +496,7 @@ are made up; each app's real ones live only in its own repo.
     "exportName": "ExampleGame",
     "minIOS": "15.0",
     "prepare": [["scripts/fetch_plugin.sh"]],
+    "afterExport": [["scripts/add_alternate_icons.py"]],
     "editorPlugins": ["res://addons/gamecenter/plugin.cfg"],
     "requiredInProject": ["GameKit.framework", "libgamecenter.ios.xcframework"],
     "packForbidden": ["tests/unit/some_test_helper.gd"],
@@ -503,6 +524,7 @@ are made up; each app's real ones live only in its own repo.
 | `godot.exportName` | no, `app` | The name Godot gives the Xcode project, scheme, and `.pck` |
 | `godot.minIOS` | no, `15.0` | The lowest `min_ios_version` allowed, and the deployment target a purchase build must have |
 | `godot.prepare` | no | Commands run before the export (install pinned plugins) |
+| `godot.afterExport` | no | Commands run after the export and before its checks and the archive, in the copy's root, with `SHIP_XCODE_DIR` and `SHIP_EXPORT_NAME` set (edit the exported project, e.g. add alternate app icons). Same format as `prepare` |
 | `godot.editorPlugins` | no | Editor plugins enabled for the export only (Game Center's export plugin links GameKit) |
 | `godot.requiredInProject` | yes, may be `[]` | Strings the exported `project.pbxproj` must contain |
 | `godot.packForbidden` | no | File names that must not be in the `.pck`, added to GUT's own |
@@ -658,7 +680,17 @@ marker at all, without moving a tag; the `--rehearse` cases prove it passes off
 on a dirty tree, a preflight check, failing tests, a build check, and an
 `.ipa` check, never calls `asc.py` or the upload tool, leaves nothing in
 `SHIP_HOME`, tags nothing, needs no credentials (the export uses the key if there is one), and refuses every other mode
-flag beside it; the privacy check runs on a real Godot 4.7 export's manifest
+flag beside it; `afterExport` is read into the config (and a malformed one
+refused), runs once in the scratch copy after the export with both
+variables, before the checks (which see its edits) and the archive, and a
+failing one stops the run before `xcodebuild`; two alternate icon sets pass
+(also with a transparent dark variant), and a missing set, a missing image,
+an icon with alpha, a set with only a dark image, configurations that list
+different icons, and an archive whose `Info.plist` lacks one each stop the
+run, while a project without the setting reports nothing; `godot-alt-icons`
+refuses a name that is not an icon set name, a configuration without the
+names, a 512 px image, an empty setting, and a project with no
+`ASSETCATALOG_COMPILER_APPICON_NAME`; the privacy check runs on a real Godot 4.7 export's manifest
 (`tests/fixtures/`) and on copies missing each required reason; the tag, lock, and cleanup cases run for
 real against the temp repo; the prepare cases (a fake `asc.py` that keeps
 versions, text, and attached builds and writes `--status-file`, and a fake

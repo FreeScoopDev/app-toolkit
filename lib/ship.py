@@ -34,7 +34,7 @@ TOOLKIT = Path(__file__).resolve().parent.parent
 ENGINES = ("godot", "xcode")
 SHIP_KEYS = {"engine", "teamId", "bundleId", "testCommand", "verifyTimeoutMinutes", "godot", "xcode", "appleId",
              "locale"}
-GODOT_KEYS = {"preset", "exportName", "minIOS", "prepare", "editorPlugins", "requiredInProject",
+GODOT_KEYS = {"preset", "exportName", "minIOS", "prepare", "afterExport", "editorPlugins", "requiredInProject",
               "packForbidden", "iap"}
 IAP_KEYS = {"shopFile", "build", "presetOptions", "requiredInProject", "marker"}
 XCODE_KEYS = {"project", "workspace", "scheme", "appTarget", "versionFile", "versionKey", "buildKey", "preflight"}
@@ -154,6 +154,7 @@ def cmd_config(repo):
         if not re.fullmatch(r"\d+(\.\d+)*", min_ios):
             raise Fail("app.json: ship.godot.minIOS must look like 15.0")
         prepare = _commands(g, "prepare", "ship.godot.")
+        after_export = _commands(g, "afterExport", "ship.godot.")
         plugins = _strlist(g, "editorPlugins", "ship.godot.")
         if "requiredInProject" not in g:
             raise Fail("app.json: ship.godot.requiredInProject is required (what the Xcode project must link, "
@@ -163,6 +164,8 @@ def cmd_config(repo):
         out += [f"SHIP_GODOT_PRESET={q(preset)}", f"SHIP_EXPORT_NAME={q(name)}", f"SHIP_MIN_IOS={q(min_ios)}",
                 f"SHIP_PREPARE_COUNT={len(prepare)}"]
         out += [shell_array(f"SHIP_PREPARE_{i}", c) for i, c in enumerate(prepare)]
+        out += [f"SHIP_AFTER_EXPORT_COUNT={len(after_export)}"]
+        out += [shell_array(f"SHIP_AFTER_EXPORT_{i}", c) for i, c in enumerate(after_export)]
         out += [shell_array("SHIP_EDITOR_PLUGINS", plugins), shell_array("SHIP_REQUIRED_IN_PROJECT", required),
                 shell_array("SHIP_PACK_FORBIDDEN", forbidden)]
         iap = g.get("iap")
@@ -1039,6 +1042,109 @@ def cmd_png_alpha(path):
     return 0
 
 
+ALT_ICONS_KEY = "ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES"
+
+
+def _alt_names(v):
+    """A build setting's list of names: Xcode writes one string with the names
+    separated by spaces, or a list."""
+    if isinstance(v, str):
+        return v.split()
+    if isinstance(v, list) and all(isinstance(s, str) for s in v):
+        return [w for s in v for w in s.split()]
+    raise Fail(f"{ALT_ICONS_KEY} is not a string or a list of strings", 1)
+
+
+def cmd_godot_alt_icons(xcode_dir, name):
+    """The alternate app icons an exported (and afterExport-edited) Godot
+    project asks for: every configuration that sets
+    ASSETCATALOG_COMPILER_APPICON_NAME lists the same alternate names, and
+    each has an .appiconset with a 1024x1024 image that exists and has no
+    alpha. Prints SHIP_ALT_ICONS as a shell array (empty when the project
+    sets no alternate icons)."""
+    pbx = Path(xcode_dir) / f"{name}.xcodeproj" / "project.pbxproj"
+    try:
+        text = pbx.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Fail(f"cannot read {name}.xcodeproj/project.pbxproj ({e})", 1)
+    if ALT_ICONS_KEY not in text:
+        print(shell_array("SHIP_ALT_ICONS", []))
+        return 0
+    objects = parse_openstep(text).get("objects")
+    if not isinstance(objects, dict):
+        raise Fail("project.pbxproj has no objects", 1)
+    configs = [(o.get("name", "?"), o.get("buildSettings") or {}) for o in objects.values()
+               if isinstance(o, dict) and o.get("isa") == "XCBuildConfiguration"]
+    names = []
+    for _, s in configs:
+        if ALT_ICONS_KEY in s:
+            for n in _alt_names(s[ALT_ICONS_KEY]):
+                if n not in names:
+                    names.append(n)
+    if not names:
+        raise Fail(f"{ALT_ICONS_KEY} is set but names no icon", 1)
+    for n in names:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", n):
+            raise Fail(f"{ALT_ICONS_KEY} names {n!r}, not an icon set name", 1)
+    with_icon = [(c, s) for c, s in configs if "ASSETCATALOG_COMPILER_APPICON_NAME" in s]
+    if not with_icon:
+        raise Fail(f"{ALT_ICONS_KEY} is set but no configuration sets ASSETCATALOG_COMPILER_APPICON_NAME", 1)
+    for c, s in with_icon:
+        got = _alt_names(s.get(ALT_ICONS_KEY, ""))
+        if sorted(set(got)) != sorted(names):
+            raise Fail(f"configuration {c} lists alternate icons {' '.join(got) or '(none)'}, "
+                       f"another lists {' '.join(names)}; every configuration must list the same", 1)
+    assets = Path(xcode_dir) / name / "Images.xcassets"
+    for n in names:
+        iconset = assets / f"{n}.appiconset"
+        try:
+            images = json.loads((iconset / "Contents.json").read_text(encoding="utf-8")).get("images", [])
+        except (OSError, ValueError, AttributeError) as e:
+            raise Fail(f"the alternate icon {n} has no readable {n}.appiconset/Contents.json ({e})", 1)
+        # As for the primary icon: the image with no appearance must have no
+        # alpha; the dark and tinted ones may be transparent.
+        big = [i for i in images if isinstance(i, dict) and i.get("size") == "1024x1024" and not i.get("appearances")
+               and i.get("filename")]
+        if not big:
+            raise Fail(f"the alternate icon {n} has no 1024x1024 image with no appearance in {n}.appiconset", 1)
+        for image in big:
+            path = iconset / image["filename"]
+            if not path.is_file():
+                raise Fail(f"the alternate icon {n}'s image {image['filename']} is missing", 1)
+            try:
+                alpha = cmd_png_alpha(str(path))
+            except Fail as e:
+                raise Fail(f"the alternate icon {n}: {e}", 1)
+            if alpha != 0:
+                raise Fail(f"the alternate icon {n}'s image {image['filename']} has an alpha channel; "
+                           "App Store Connect refuses it", 1)
+    print(shell_array("SHIP_ALT_ICONS", names))
+    return 0
+
+
+def cmd_archive_alt_icons(archive, names):
+    """The archived app's Info.plist lists every alternate icon under
+    CFBundleIcons / CFBundleAlternateIcons (actool writes it there from
+    ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES)."""
+    apps = sorted((Path(archive) / "Products" / "Applications").glob("*.app"))
+    if len(apps) != 1:
+        raise Fail(f"expected one .app in the archive, found {len(apps)}", 1)
+    try:
+        with open(apps[0] / "Info.plist", "rb") as f:
+            doc = plistlib.load(f)
+    except (OSError, plistlib.InvalidFileException, ValueError) as e:
+        raise Fail(f"cannot read the archived app's Info.plist ({e})", 1)
+    icons = doc.get("CFBundleIcons") if isinstance(doc, dict) else None
+    alternates = icons.get("CFBundleAlternateIcons") if isinstance(icons, dict) else None
+    if not isinstance(alternates, dict):
+        alternates = {}
+    for n in names:
+        if n not in alternates:
+            raise Fail(f"the archive does not include the alternate icon {n}", 1)
+    print(f"alternate icons in the archive: {' '.join(names)}")
+    return 0
+
+
 def cmd_ipa_info(ipa):
     """The bundle id, version and build the .ipa itself carries."""
     try:
@@ -1626,6 +1732,7 @@ def main(argv):
         "plist-false": (2, lambda: cmd_plist_false(*args)),
         "shop-on": (1, lambda: cmd_shop_on(*args)),
         "png-alpha": (1, lambda: cmd_png_alpha(*args)),
+        "godot-alt-icons": (2, lambda: cmd_godot_alt_icons(*args)),
         "ipa-info": (1, lambda: cmd_ipa_info(*args)),
         "manifest-read": (1, lambda: cmd_manifest_read(*args)),
         "marker-read": (1, lambda: cmd_marker_read(*args)),
@@ -1664,6 +1771,10 @@ def main(argv):
             else:
                 raise Fail(f"godot-patch: bad argument {flag}")
         return cmd_godot_patch(args[0], args[1], plugins, options) or 0
+    if cmd == "archive-alt-icons":
+        if len(args) < 2:
+            raise Fail("usage: ship.py archive-alt-icons <archive> <icon name>...")
+        return cmd_archive_alt_icons(args[0], args[1:]) or 0
     if cmd == "manifest-write":
         return cmd_manifest_write(args[0], args[1:]) or 0
     if cmd == "changed-since-release":
