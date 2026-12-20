@@ -20,8 +20,9 @@ GODOT=${GODOT:-godot}
 
 # macOS runs this with bash 3.2, where "${a[@]}" on an empty array is an
 # unbound-variable abort under set -u: every array that may be empty is
-# expanded as ${a[@]+"${a[@]}"}. (The SHIP_PREPARE_* and SHIP_IAP_BUILD_*
-# commands are never empty: lib/ship.py config refuses an empty one.)
+# expanded as ${a[@]+"${a[@]}"}. (The SHIP_PREPARE_*, SHIP_AFTER_EXPORT_* and
+# SHIP_IAP_BUILD_* commands are never empty: lib/ship.py config refuses an
+# empty one.)
 
 backend_source() {
   shippy_out godot-source "$1" "$SHIP_GODOT_PRESET"
@@ -77,6 +78,14 @@ backend_build() {
     || die "godot --export-release '$SHIP_GODOT_PRESET' failed"
   local pbx="$xc/$name.xcodeproj/project.pbxproj"
   [ -f "$pbx" ] || die "the export made no $name.xcodeproj (is ship.godot.exportName right?)"
+  # The app's own edits to the exported project (alternate app icons, which
+  # Godot's export cannot add), in the copy, before the checks see it.
+  for ((i = 0; i < SHIP_AFTER_EXPORT_COUNT; i++)); do
+    eval "cmd=(\"\${SHIP_AFTER_EXPORT_$i[@]}\")"
+    ( cd "$SRC" && SHIP_XCODE_DIR="$xc" SHIP_EXPORT_NAME="$name" logged build "${cmd[@]}" ) \
+      || die "after-export step failed: ${cmd[*]}"
+  done
+  [ -f "$pbx" ] || die "the after-export steps left no $name.xcodeproj/project.pbxproj"
 
   # 4. Check what was exported before spending time on an archive.
   grep -q "MARKETING_VERSION = $SRC_VERSION;" "$pbx" || die "the Xcode project's MARKETING_VERSION isn't $SRC_VERSION"
@@ -108,6 +117,12 @@ backend_build() {
   "${SHIPPY[@]}" png-alpha "$icon" 2>"$WORK/icon.err" || code=$?
   [ $code -ne 1 ] || die "$(cat "$WORK/icon.err" 2>/dev/null | tail -n 1 | grep . || echo 'the app icon has an alpha channel')"
   [ $code -eq 0 ] || die "the 1024 icon cannot be read"
+  # Alternate app icons (ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES): each
+  # set has a 1024 image without alpha, and every configuration lists them.
+  local alt SHIP_ALT_ICONS=()
+  alt=$(shippy_out godot-alt-icons "$xc" "$name")
+  eval "$alt"
+  [ ${#SHIP_ALT_ICONS[@]} -eq 0 ] || echo "ship: build: alternate app icons: ${SHIP_ALT_ICONS[*]}"
   local pck="$xc/$name.pck"
   [ -f "$pck" ] || die "the export made no $name.pck"
   for n in ${SHIP_PACK_FORBIDDEN[@]+"${SHIP_PACK_FORBIDDEN[@]}"}; do
@@ -130,4 +145,8 @@ backend_build() {
     DEVELOPMENT_TEAM="$SHIP_TEAM_ID" \
     CODE_SIGN_STYLE=Automatic || die "xcodebuild archive failed"
   [ -d "$ARCHIVE" ] || die "xcodebuild archive made no archive"
+  # 6. The alternate icons made it into the app (CFBundleAlternateIcons).
+  if [ ${#SHIP_ALT_ICONS[@]} -gt 0 ]; then
+    shippy_out archive-alt-icons "$ARCHIVE" "${SHIP_ALT_ICONS[@]}" >/dev/null
+  fi
 }

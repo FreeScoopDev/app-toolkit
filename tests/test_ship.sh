@@ -148,6 +148,18 @@ if a and a[0] == "archive":
                "build": re.search(r"CURRENT_PROJECT_VERSION = (.*?);", pbx).group(1),
                "name": os.path.basename(opt("-scheme")), "native": os.path.exists(xcconfig)},
               open(os.path.join(opt("-archivePath"), "fake.json"), "w"))
+    # Alternate app icons: actool lists them in the app's Info.plist, which is
+    # written only when the project sets them (alt-icon-drop leaves one out).
+    alt = re.search(r'ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "?([^";]*)"?;', pbx)
+    if alt:
+        names = alt.group(1).split()
+        if brk == "alt-icon-drop":
+            names = names[:-1]
+        app = os.path.join(opt("-archivePath"), "Products", "Applications", os.path.basename(opt("-scheme")) + ".app")
+        os.makedirs(app)
+        plistlib.dump({"CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconName": "AppIcon"},
+                                         "CFBundleAlternateIcons": {n: {"CFBundleIconName": n} for n in names}}},
+                      open(os.path.join(app, "Info.plist"), "wb"), fmt=plistlib.FMT_BINARY)
 elif "-exportArchive" in a:
     # The real xcodebuild prints its whole command line, key arguments included.
     print("Command line invocation:\n    /usr/bin/xcodebuild " + " ".join(a))
@@ -586,6 +598,124 @@ ship "$A" --no-upload
 if [[ $CODE -eq 0 ]] && grep -q 'purchase plugin: included' <<<"$OUT" && grep -q '^build_iap' "$FAKE_LOG"; then ok "ship: shop on builds and links the purchase plugin"
 else bad "ship: shop on (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
 rm -rf "$T/shiphome"/ShipTest-*
+# --- afterExport: the app's own edits to the exported project, and alternate icons -------------------------------------
+[[ $CODE -eq 0 ]] && ! grep -q 'alternate app icons' <<<"$OUT" && ! grep -q '^after-export' "$FAKE_LOG" \
+  && ok "ship: with no afterExport and no alternate icons, no hook runs and no icon check reports" \
+  || bad "ship: a run with no afterExport reported alternate icons or ran a hook"
+rm -rf "$T/shiphome"/ShipTest-*
+cp "$A/.claude/app.json" "$T/app.json.noafter"
+# The hook: logs where it ran and what it was given, then (FAKE_AFTER_MODE)
+# fails, edits the version (which the checks must then see), or adds two
+# alternate icon sets as the game's own script would, each in a broken variant.
+cat >"$A/scripts/after_export.py" <<'EOF'
+#!/usr/bin/env python3
+import json, os, re, struct, sys, zlib
+xc, name, mode = os.environ["SHIP_XCODE_DIR"], os.environ["SHIP_EXPORT_NAME"], os.environ.get("FAKE_AFTER_MODE", "")
+open(os.environ["FAKE_LOG"], "a").write(f"after-export in {os.getcwd()} dir={xc} name={name} args={' '.join(sys.argv[1:])}\n")
+if mode == "fail":
+    sys.exit("after-export: cannot edit the project")
+pbx_path = f"{xc}/{name}.xcodeproj/project.pbxproj"
+lines = open(pbx_path).read().splitlines()
+if mode == "version":
+    open(pbx_path, "w").write("\n".join(re.sub(r"^MARKETING_VERSION = .*;", "MARKETING_VERSION = 0.0.1;", l) for l in lines) + "\n")
+    sys.exit(0)
+if not mode.startswith("alt"):
+    sys.exit(0)
+alts = ["AppIconRed", "AppIconOrange"]
+settings = [l for l in lines if re.fullmatch(r"[A-Z_]+ = \S+;", l)]
+other = [l for l in lines if l not in settings]
+def config(cid, cname, names):
+    body = "".join(f"\t\t\t\t{l}\n" for l in settings)
+    body += f'\t\t\t\tASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;\n\t\t\t\tASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "{" ".join(names)}";\n'
+    return f"\t\t{cid} /* {cname} */ = {{\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbuildSettings = {{\n{body}\t\t\t}};\n\t\t\tname = {cname};\n\t\t}};\n"
+files = "".join(f'\t\t\t\t"{l}",\n' for l in other)
+pbx = ("// !$*UTF8*$!\n{\n\tarchiveVersion = 1;\n\tobjects = {\n"
+       + f"\t\tF1 = {{\n\t\t\tisa = PBXFrameworksBuildPhase;\n\t\t\tfiles = (\n{files}\t\t\t);\n\t\t}};\n"
+       + config("C1", "Debug", alts) + config("C2", "Release", alts[:1] if mode == "alt-mismatch" else alts)
+       + "\t};\n\trootObject = F1;\n}\n")
+open(pbx_path, "w").write(pbx)
+def png(color_type):
+    ch = {2: 3, 6: 4}[color_type]
+    raw = b"".join(b"\0" + b"\x80" * (1024 * ch) for _ in range(1024))
+    def chunk(k, d):
+        return struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, color_type, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+for n in alts:
+    if mode == "alt-missing-set" and n == "AppIconOrange":
+        continue
+    d = f"{xc}/{name}/Images.xcassets/{n}.appiconset"
+    os.makedirs(d)
+    json.dump({"images": [{"filename": f"{n}-1024.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
+               "info": {"author": "xcode", "version": 1}}, open(f"{d}/Contents.json", "w"))
+    if mode == "alt-missing-image" and n == "AppIconOrange":
+        continue
+    open(f"{d}/{n}-1024.png", "wb").write(png(6 if mode == "alt-alpha" and n == "AppIconOrange" else 2))
+EOF
+chmod +x "$A/scripts/after_export.py"
+python3 - "$A/.claude/app.json" <<'PY2'
+import json, sys
+cfg = json.load(open(sys.argv[1])); cfg["ship"]["godot"]["afterExport"] = [["scripts/after_export.py", "--edit"]]
+json.dump(cfg, open(sys.argv[1], "w"), indent=2)
+PY2
+release "afterExport hook"
+CFG=$(python3 "$K/lib/ship.py" config "$A")
+mkdir -p "$T/cfgnoafter/.claude"; cp "$T/app.json.noafter" "$T/cfgnoafter/.claude/app.json"
+CFG0=$(python3 "$K/lib/ship.py" config "$T/cfgnoafter")
+grep -qx 'SHIP_AFTER_EXPORT_COUNT=1' <<<"$CFG" && grep -qx 'SHIP_AFTER_EXPORT_0=(scripts/after_export.py --edit)' <<<"$CFG" \
+  && grep -qx 'SHIP_AFTER_EXPORT_COUNT=0' <<<"$CFG0" && ! grep -q 'SHIP_AFTER_EXPORT_0' <<<"$CFG0" \
+  && ok "config: ship.godot.afterExport is read into SHIP_AFTER_EXPORT_COUNT and SHIP_AFTER_EXPORT_<i> (0 when left out)" \
+  || bad "config: afterExport: $(grep AFTER <<<"$CFG")"
+rm -rf "$T/cfgnoafter"
+REFUSED=0
+for bad_value in '"scripts/after_export.py"' '[[]]' '[["scripts/after_export.py", ""]]' '[["scripts/after_export.py", 3]]'; do
+  mkdir -p "$T/cfgbad/.claude"
+  python3 - "$A/.claude/app.json" "$T/cfgbad/.claude/app.json" "$bad_value" <<'PY2'
+import json, sys
+cfg = json.load(open(sys.argv[1])); cfg["ship"]["godot"]["afterExport"] = json.loads(sys.argv[3])
+json.dump(cfg, open(sys.argv[2], "w"))
+PY2
+  code=0; out=$(python3 "$K/lib/ship.py" config "$T/cfgbad" 2>&1) || code=$?
+  if [[ $code -eq 2 ]] && grep -q 'ship.godot.afterExport must be a list of commands' <<<"$out"; then REFUSED=$((REFUSED + 1))
+  else bad "config: a malformed afterExport ($bad_value) is not refused (exit $code): $out"; fi
+done
+rm -rf "$T/cfgbad"
+[[ $REFUSED -eq 4 ]] && ok "config: a malformed ship.godot.afterExport (a string, an empty command, an empty or non-string argument) is refused"
+# A plain hook: runs once, in the scratch copy, after the export, with both
+# variables naming the copy's exported project; nothing else changes.
+# (macOS reports the temp folder as /private/var/..., so match on its name.)
+ship "$A" --no-upload
+HOOK=$(grep '^after-export' "$FAKE_LOG" | tail -n 1)
+if [[ $CODE -eq 0 && $(grep -c '^after-export' "$FAKE_LOG") -eq 1 ]] \
+   && [[ "$HOOK" == "after-export in "*"${T##*/}/shiphome/run-ShipTest."*"/src dir="*"${T##*/}/shiphome/run-ShipTest."*"/xcode name=ShipTest args=--edit" ]] \
+   && ! grep -q 'alternate app icons' <<<"$OUT"; then
+  ok "ship: an afterExport command runs once, in the scratch copy, with SHIP_XCODE_DIR and SHIP_EXPORT_NAME"
+else bad "ship: afterExport hook (exit $CODE): $HOOK / $(tail -n 3 <<<"$OUT")"; fi
+ORDER=$(grep -E '^(godot .*--export-release|after-export |xcodebuild archive)' "$FAKE_LOG" | tail -n 3 | awk '{print $1}' | tr '\n' ' ')
+[[ "$ORDER" == "godot after-export xcodebuild " ]] && ok "ship: afterExport runs after the export and before the archive" || bad "ship: afterExport order: $ORDER"
+rm -rf "$T/shiphome"/ShipTest-*
+# The checks see the edited project, and a failing hook stops the run before xcodebuild.
+FAKE_AFTER_MODE=version fails_before_upload "afterExport runs before the checks, which see its edits" build "MARKETING_VERSION isn't 1.2.0"
+X0=$(calls "xcodebuild archive")
+FAKE_AFTER_MODE=fail fails_before_upload "a failed afterExport step stops the run" build "after-export step failed: scripts/after_export.py --edit"
+[[ $(calls "xcodebuild archive") -eq $X0 ]] && ok "ship: a failed afterExport step stops the run before xcodebuild" || bad "ship: archived after a failed afterExport step"
+[[ -z "$(git -C "$A" status --porcelain)" ]] && ok "ship: afterExport never edits the repo" || bad "ship: afterExport edited the repo: $(git -C "$A" status --porcelain)"
+# Alternate icons: right, then each way the export check and the archive check fail.
+FAKE_AFTER_MODE=alt ship "$A" --no-upload
+if [[ $CODE -eq 0 ]] && grep -q '^ship: build: alternate app icons: AppIconRed AppIconOrange$' <<<"$OUT" && grep -q '^ship: export: passed' <<<"$OUT"; then
+  ok "ship: two alternate icon sets, each a 1024 image without alpha, listed in every configuration and in the archive, pass"
+else bad "ship: alternate icons (exit $CODE): $(tail -n 5 <<<"$OUT")"; fi
+rm -rf "$T/shiphome"/ShipTest-*
+X0=$(calls "xcodebuild archive")
+FAKE_AFTER_MODE=alt-missing-set fails_before_upload "alt icons: a missing icon set stops the run" build "the alternate icon AppIconOrange has no readable AppIconOrange.appiconset/Contents.json"
+FAKE_AFTER_MODE=alt-missing-image fails_before_upload "alt icons: a missing 1024 image stops the run" build "the alternate icon AppIconOrange's image AppIconOrange-1024.png is missing"
+FAKE_AFTER_MODE=alt-alpha fails_before_upload "alt icons: an icon with alpha stops the run" build "the alternate icon AppIconOrange's image AppIconOrange-1024.png has an alpha channel"
+FAKE_AFTER_MODE=alt-mismatch fails_before_upload "alt icons: configurations that list different icons stop the run" build "configuration Release lists alternate icons AppIconRed, another lists AppIconRed AppIconOrange"
+[[ $(calls "xcodebuild archive") -eq $X0 ]] && ok "ship: every alternate icon export check stops the run before xcodebuild" || bad "ship: archived after a failed alternate icon check"
+FAKE_AFTER_MODE=alt FAKE_XCB_BREAK=alt-icon-drop fails_before_upload "alt icons: an archive whose Info.plist lacks one stops the run" build "the archive does not include the alternate icon AppIconOrange"
+cp "$T/app.json.noafter" "$A/.claude/app.json"; rm -f "$A/scripts/after_export.py"; release "afterExport off"
+rm -f "$T/app.json.noafter"
+
 # The smallest config: requiredInProject [], no editorPlugins, an iap with no
 # presetOptions (this preset turns the plugin on itself). Under macOS's bash
 # 3.2 each empty array once aborted the run with exit 0, having built nothing.
